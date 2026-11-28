@@ -27,13 +27,14 @@ pub async fn run(path: Option<PathBuf>) -> Result<()> {
         &config.github.token_file.display().to_string(),
     )?
     .into();
-    config.api.token_file = prompt(
-        "Management token file (at least 32 characters)",
-        &config.api.token_file.display().to_string(),
-    )?
-    .into();
+    let management_file = prompt("Management token file or automatic generation", "auto")?;
+    if management_file != "auto" {
+        config.api.token_file = Some(management_file.into());
+    }
     let github_token = read_secret_file(&config.github.token_file)?;
-    config.management_token(&github_token)?;
+    if config.api.token_file.is_some() {
+        config.management_token(&github_token)?;
+    }
     #[cfg(feature = "github")]
     let github = GitHubBackend::new(github_token.clone())?;
     config.docker.socket =

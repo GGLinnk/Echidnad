@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use config::{Config, ConfigArgs, read_secret_file};
 use echidnad_core::{ProvisioningBackend, SchedulingBackend};
 use manager::Manager;
@@ -70,17 +70,18 @@ async fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     match cli.command {
-        Command::Serve => serve(cli.config.load()?).await,
+        Command::Serve => serve(cli.config.load(&matches)?).await,
         Command::Setup => setup::run(cli.config.config).await,
         Command::Validate => {
-            cli.config.load()?;
+            cli.config.load(&matches)?;
             println!("Configuration is valid.");
             Ok(())
         }
         Command::Doctor { json } => {
-            let config = cli.config.load()?;
+            let config = cli.config.load(&matches)?;
             let token = read_secret_file(&config.github.token_file)?;
             let manager = build_manager(config, token)?;
             let checks = diagnostics(&manager).await;
@@ -98,7 +99,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::DryRun { json } => {
-            let config = cli.config.load()?;
+            let config = cli.config.load(&matches)?;
             let token = read_secret_file(&config.github.token_file)?;
             let manager = build_manager(config, token)?;
             let plan = manager.plan().await?;
@@ -112,8 +113,7 @@ async fn main() -> Result<()> {
         Command::Health { port } => {
             let address = match port {
                 Some(port) => (Ipv4Addr::LOCALHOST, port).into(),
-                None if cli.config.config.is_some() => cli.config.load()?.api.bind,
-                None => config::ApiConfig::default().bind,
+                None => cli.config.health_bind(&matches)?,
             };
             health(address).await
         }
@@ -149,6 +149,7 @@ fn build_manager(config: Config, github_token: SecretString) -> Result<Manager> 
         Ok(Manager::new(
             config,
             docker,
+            github.clone(),
             github.clone(),
             github,
             scheduler,
@@ -250,10 +251,17 @@ pub(crate) async fn diagnostics(manager: &Manager) -> Vec<Check> {
             Err(error) => check("GitHub rate limit", Err(error)),
         });
     }
-    checks.push(check(
-        "scheduler and demand",
-        manager.plan().await.map(|_| ()),
-    ));
+    match manager.plan().await {
+        Ok(plan) => {
+            checks.push(check("scheduler and demand", Ok(())));
+            checks.extend(plan.blockers().map(|(pool, reason)| Check {
+                name: "pool reconciliation",
+                status: "error",
+                detail: format!("{pool}: {reason}"),
+            }));
+        }
+        Err(error) => checks.push(check("scheduler and demand", Err(error))),
+    }
     checks.push(Check {
         name: "GitHub write permission",
         status: "unverified",
@@ -280,9 +288,10 @@ fn check(name: &'static str, result: Result<()>) -> Check {
 
 async fn serve(config: Config) -> Result<()> {
     let github_token = read_secret_file(&config.github.token_file)?;
-    let token = config.management_token(&github_token)?;
-    let manager = Arc::new(build_manager(config, github_token)?);
+    let manager = Arc::new(build_manager(config, github_token.clone())?);
     let _lock = manager.lock()?;
+    let token = manager.config.initialize_management_token(&github_token)?;
+    drop(github_token);
     let listener = TcpListener::bind(manager.config.api.bind)
         .await
         .context("binding management HTTP listener")?;

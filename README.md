@@ -4,9 +4,46 @@
 
 ## Development status
 
-Version `0.1.0` is under validation. The supported configuration for testing uses persistent runners, trusted workflows, and host steps inside the worker container. GitHub and Docker lifecycle tests, native ARM64 runtime tests, and release security checks are required before distribution. See [validation and release gates](docs/validation.md) and [Chimera capability evidence](docs/chimera.md).
+Version `0.1.0` is under validation. Local fixtures have exercised Chimera shell execution and Docker provisioning. The worker dependency audit, live GitHub lifecycle, native ARM64 runtime and release images still require validation. See [conformance](docs/conformance.md), [validation evidence](docs/validation.md) and [Chimera capabilities](docs/chimera.md).
 
-## Build and configure
+## Deploy with Portainer
+
+The stack needs a Docker Standalone environment, a private GitHub repository or organization, and manager and worker images built from this revision. The current GHCR release defaults remain blocked by validation. The Forgejo images tagged `0.1.0-test-f2d870a` predate native bootstrap and require the previous deployment configuration.
+
+1. In GitHub, create a fine-grained personal access token scoped to the target. For a repository, grant **Administration** read and write and **Actions** read. For an organization, grant **Self-hosted runners** read and write. [GitHub runner permissions](https://docs.github.com/en/rest/actions/self-hosted-runners)
+2. In Portainer, select the Docker Standalone environment and open **Stacks → Add stack → Web editor**. Name the stack `echidnad` and paste the complete contents of [compose.yaml](compose.yaml). [Portainer stack documentation](https://docs.portainer.io/user/docker/stacks/add)
+3. Under **Environment variables**, add the following entries. Paste the GitHub token in Portainer and keep it out of the Compose editor.
+
+   | Name | Value |
+   |---|---|
+   | `ECHIDNAD_BOOTSTRAP_TARGET` | GitHub `owner/private-repository` or organization name |
+   | `ECHIDNAD_BOOTSTRAP_POLICY` | `trusted-persistent` |
+   | `ECHIDNAD_GITHUB_PAT` | The fine-grained GitHub token |
+   | `ECHIDNAD_MANAGER_IMAGE` | Manager image from this revision while the default GHCR tag is unavailable |
+   | `ECHIDNAD_WORKER_IMAGE` | Worker image from the same revision while the default GHCR tag is unavailable |
+
+4. If the worker image is private, open **Images** in the same Portainer environment, select the authenticated registry and pull the exact `ECHIDNAD_WORKER_IMAGE` reference. [Portainer image pull documentation](https://docs.portainer.io/user/docker/images/pull)
+5. Select **Deploy the stack**. Open the manager's logs in Portainer, then check **Settings → Actions → Runners** in GitHub for an online runner with the `echidnad` label. Docker health reports manager liveness. GitHub runner status confirms registration.
+
+The bootstrap only needs those Portainer inputs. Compose materializes the GitHub token as `/run/secrets/github_token` for the manager. The manager generates its own API token at `/var/lib/echidnad/management-token` and keeps it in the `state` volume. Keep that volume and the manager instance name stable across redeployments. An explicit `api.token_file` takes precedence, followed by a mounted `/run/secrets/management_token`, then the generated token. Use Docker Standalone because the Compose environment-backed secret requires Docker Compose support. [Docker Compose secret sources](https://docs.docker.com/reference/compose-file/secrets/)
+
+Bootstrap creates one persistent pool. A repository pool starts at one worker and can scale up to two. An organization pool uses one worker. The manager pulls a missing public worker image anonymously when provisioning and verifies its platform.
+
+To verify an online runner, add this workflow to `.github/workflows/echidnad-smoke.yml` on the GitHub repository's default branch and run **Echidnad smoke** from the **Actions** tab.
+
+```yaml
+name: Echidnad smoke
+on: workflow_dispatch
+permissions: {}
+jobs:
+  smoke:
+    runs-on: [self-hosted, linux, echidnad]
+    timeout-minutes: 5
+    steps:
+      - run: printf 'Echidnad shell job completed\n'
+```
+
+## Build and configure locally
 
 Run these commands from the repository root with Rust 1.99 or newer.
 
@@ -19,30 +56,18 @@ cargo build --locked --manifest-path worker/Cargo.toml
 ./target/debug/echidnad --config ./echidnad.toml dry-run --json
 ```
 
-Use a repository-scoped token with Administration write access for runner management and Actions read access when repository autoscaling is enabled. Organization pools need organization Self-hosted runners write access. Put each credential in a separate file. The GitHub manager token and the management API token are distinct, and the latter requires at least 32 bytes. Generate a random management token, for example with `openssl rand -hex 32`. Supply file paths to the wizard. Review the target and labels before starting reconciliation.
+The CLI wizard accepts a GitHub token file and an optional existing management token file. A supplied management token must contain at least 32 printable ASCII bytes and differ from the GitHub token. Review the target and labels before starting reconciliation.
 
-For automation, use [the configuration example](echidnad.example.toml), environment variables, or CLI flags. A pool requires explicit `lifecycle = "persistent"` and `trust = "trusted"`. Use a private, controlled GitHub repository and a custom label matching the workflow's `runs-on`, such as `[self-hosted, echidnad]`.
+For fully configured automation, use [the TOML example](echidnad.example.toml), environment variables, or CLI flags. Explicit pool definitions take precedence over deriving a pool from bootstrap inputs. An explicit pool requires `lifecycle = "persistent"` and `trust = "trusted"` and can select its own image, labels and resource limits.
 
-## Docker Compose and Portainer
-
-The Compose manifest references `ghcr.io/gglinnk/echidnad:0.1.0` and `ghcr.io/gglinnk/echidnad-worker:0.1.0`. Those references require the validated release images. For a local development build, from the repository root on a Docker host, run the following commands and use the resulting local worker tag in the pool configuration.
+To build test images on a Docker host, run these commands from the repository root.
 
 ```sh
 docker build --target manager -t echidnad:dev .
 docker build --target worker -t echidnad-worker:dev .
-ECHIDNAD_MANAGER_IMAGE=echidnad:dev docker compose up -d manager
 ```
 
-After release publication, use the source repository as a Portainer Git stack with `compose.yaml`. Pre-pull every configured worker image on the target Docker engine. With the default image references, use the following commands.
-
-```sh
-docker compose --profile tools pull manager worker-image
-docker compose up -d manager
-docker compose exec manager echidnad --config /etc/echidnad/echidnad.toml doctor
-docker compose exec manager echidnad --config /etc/echidnad/echidnad.toml dry-run
-```
-
-Compose expects `./echidnad.toml`, `./secrets/github-token` and `./secrets/management-token` by default. Set `ECHIDNAD_CONFIG_PATH`, `ECHIDNAD_GITHUB_SECRET_PATH` and `ECHIDNAD_MANAGEMENT_SECRET_PATH` on the Compose host to override their locations. Keep the state volume and the Docker instance identifier stable. Use one manager per Docker instance namespace and share the same state volume when replacing a manager. The worker image must be available locally so dry-run can inspect it without pulling.
+Supply the bootstrap variables above and set `ECHIDNAD_MANAGER_IMAGE=echidnad:dev` and `ECHIDNAD_WORKER_IMAGE=echidnad-worker:dev` in the Compose environment. Run `docker compose up -d manager` from the repository root. Only `manager` is a Compose service. The manager allocates individual workers through Docker.
 
 The manager's Docker socket grants control of the Docker host. Workers receive a short-lived registration credential in a private file before startup. Their filesystem, isolated bridge, and Docker resource reservations apply to trusted workflows. A workflow can act with its own worker's identity. Keep the manager socket, its secrets, and other workers' state off worker mounts and networks.
 
@@ -50,7 +75,9 @@ The manager's Docker socket grants control of the Docker host. Workers receive a
 
 Pools start at their configured minimums. Repository pools with `autoscale = true` can add workers for queued jobs whose labels match that pool. Persistent scale-in, scale-to-zero, and strict ephemeral execution are unavailable. An inactive worker blocks replacement in its pool until an operator inspects it and requests cleanup. Cleanup checks the worker's original GitHub scope from Docker inventory and requires any corresponding registration to be offline and idle.
 
-The loopback management service serves liveness and readiness endpoints at `/health` and `/health/ready`. Versioned endpoints require a management bearer token. See the [OpenAPI document](docs/openapi.yaml). The Compose deployment leaves the management port inside the manager container.
+The loopback management service exposes `/health` for liveness and `/health/ready` for readiness. Versioned endpoints require a management bearer token. See the [OpenAPI document](docs/openapi.yaml). The Compose deployment keeps the port inside the manager container. `echidnad doctor` reports configuration and connectivity checks. `echidnad dry-run --json` reports the next plan, including images that reconciliation would need to pull.
+
+## Configuration precedence
 
 | TOML setting | Environment | CLI override |
 |---|---|---|
@@ -63,8 +90,21 @@ The loopback management service serves liveness and readiness endpoints at `/hea
 | `state.directory` | `ECHIDNAD_STATE_DIRECTORY` | `--state-directory` |
 | `limits` | `ECHIDNAD_LIMITS` | `--limits` with a JSON object |
 | `pools` | `ECHIDNAD_POOLS` | `--pools` with a JSON array |
+| `bootstrap.target` | `ECHIDNAD_BOOTSTRAP_TARGET` | `--bootstrap-target` |
+| `bootstrap.policy` | `ECHIDNAD_BOOTSTRAP_POLICY` | `--bootstrap-policy` |
+| `bootstrap.worker_image` | `ECHIDNAD_BOOTSTRAP_WORKER_IMAGE` | `--bootstrap-worker-image` |
+| Dotted configuration keys | `ECHIDNAD_OVERRIDES` with a JSON object | Repeat `--set KEY=TOML_VALUE` |
 
-CLI settings override environment variables, which override TOML, which overrides defaults. Without a path, discovery checks `./echidnad.toml`, `$XDG_CONFIG_HOME/echidnad/echidnad.toml` (or `~/.config/echidnad/echidnad.toml`), and `/etc/echidnad/echidnad.toml`. Config changes take effect when the manager restarts. Existing workers retain their registration, labels, and container settings.
+Precedence is `CLI > ENV > CONFIG > DEFAULT`. The dedicated `limits` and `pools` inputs replace the corresponding group. Use dotted overrides to change individual fields. Within the same source, dotted overrides apply after dedicated settings. Dotted array indices address existing elements, for example `pools.0.maximum`. Without a path, discovery checks `./echidnad.toml`, `$XDG_CONFIG_HOME/echidnad/echidnad.toml` (or `~/.config/echidnad/echidnad.toml`), and `/etc/echidnad/echidnad.toml`. Config changes take effect when the manager restarts. Existing workers retain their registration, labels, and container settings.
+
+This validation command reads `./echidnad.toml` from the repository root. The CLI sets the final `limits.maximum_workers` to `4`, and the environment supplies `limits.maximum_starts_per_cycle = 2`.
+
+```sh
+ECHIDNAD_OVERRIDES='{"limits.maximum_workers":6,"limits.maximum_starts_per_cycle":2}' \
+  ./target/debug/echidnad --config ./echidnad.toml --set limits.maximum_workers=4 validate
+```
+
+## Quality checks
 
 Run `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, and `cargo test --locked --workspace --all-features` from the repository root.
 

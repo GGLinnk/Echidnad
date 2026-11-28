@@ -56,7 +56,7 @@ paths:
       summary: Report backend selection and capability validation status
       responses:
         '200':
-          description: Readiness, backend selection, and known capability status.
+          description: Readiness, backend selection, and bounded read-only observations of the configured host and pools.
           content:
             application/json:
               schema:
@@ -173,6 +173,8 @@ paths:
                 $ref: '#/components/schemas/Reconciliation'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/MutationInProgress'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -201,7 +203,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          description: The manager could not safely complete cleanup for this worker.
+          description: The manager could not safely complete cleanup for this worker, or another manual reconciliation or cleanup is in progress.
           content:
             application/json:
               schema:
@@ -225,6 +227,12 @@ components:
             $ref: '#/components/schemas/Error'
     Unavailable:
       description: An orchestration dependency or observation is unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    MutationInProgress:
+      description: A manual reconciliation or cleanup is already in progress.
       content:
         application/json:
           schema:
@@ -259,7 +267,7 @@ components:
               revision: {type: string}
     Capabilities:
       type: object
-      required: [ready, backends, capabilities]
+      required: [ready, backends, capabilities, runtime]
       properties:
         ready: {type: boolean}
         backends:
@@ -276,6 +284,43 @@ components:
           type: object
           additionalProperties:
             enum: [supported, unsupported, unavailable, degraded, unverified]
+        runtime:
+          $ref: '#/components/schemas/RuntimeCapabilities'
+    RuntimeCapabilities:
+      type: object
+      description: Read-only observations cached for up to 15 seconds. The manager reports unverified checks if a concurrent request is refreshing the observations or the probe budget is exhausted.
+      required: [docker, cpu_memory_limits, host, pools]
+      properties:
+        docker:
+          $ref: '#/components/schemas/RuntimeCheckStatus'
+        cpu_memory_limits:
+          description: Whether the Docker daemon reports that CPU, memory, swap, and PID limits are available.
+          allOf:
+            - $ref: '#/components/schemas/RuntimeCheckStatus'
+        host:
+          oneOf:
+            - $ref: '#/components/schemas/HostCapacity'
+            - type: 'null'
+        pools:
+          type: array
+          items:
+            $ref: '#/components/schemas/PoolRuntimeCapabilities'
+    RuntimeCheckStatus:
+      type: string
+      enum: [supported, unavailable, unverified]
+    PoolRuntimeCapabilities:
+      type: object
+      required: [pool, github_runner_inventory, image]
+      properties:
+        pool: {type: string}
+        github_runner_inventory:
+          description: Whether the manager could read the target's runner inventory. This check does not verify registration or deletion permissions.
+          allOf:
+            - $ref: '#/components/schemas/RuntimeCheckStatus'
+        image:
+          type: string
+          enum: [ready, missing, incompatible_architecture, unavailable, unverified]
+          description: Local worker image metadata and host architecture compatibility.
     Architecture:
       type: string
       enum: [amd64, arm64]
@@ -404,7 +449,7 @@ components:
         reason: {type: string}
     Plan:
       type: object
-      required: [host, workers, input, create, blocked, unmatched_jobs, minimums_online]
+      required: [host, workers, input, create, images_to_pull, blocked, unmatched_jobs, minimums_online]
       properties:
         host:
           $ref: '#/components/schemas/HostCapacity'
@@ -418,6 +463,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Decision'
+        images_to_pull:
+          type: array
+          description: Worker image references to pull before the proposed starts.
+          items: {type: string}
         blocked:
           type: array
           items:

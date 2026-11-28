@@ -43,9 +43,10 @@ async fn repository_and_organization_mint_scope_specific_registration_credential
     register_mock(&server, &format!("{RUNNER_PATH}/registration-token")).await;
     register_mock(&server, "/orgs/example/actions/runners/registration-token").await;
     let backend = backend(&server);
+    let registration: &dyn RunnerRegistrationAuth = &backend;
     let org = GitHubTarget::parse("example").unwrap();
     for target in [repository(), org] {
-        let token = backend.registration_token(&target).await.unwrap();
+        let token = registration.registration_token(&target).await.unwrap();
         assert_eq!(token.expose_secret(), REGISTRATION_TOKEN);
         assert!(!format!("{token:?}").contains(REGISTRATION_TOKEN));
     }

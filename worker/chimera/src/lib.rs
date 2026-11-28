@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
 use chimera::{
     cache::scope::ScopeRegistry,
     config::{ChimeraPaths, RunnerCredentials, load_runner_credentials},
@@ -14,7 +15,7 @@ use chimera::{
     github::registration::register,
     runner::{Runner, SHUTDOWN_CANCEL_GRACE},
 };
-use echidnad_core::{Lifecycle, WorkerSpec};
+use echidnad_core::{ExecutionBackend, Lifecycle, WorkerSpec};
 use tokio::{process::Command, sync::watch, time::timeout};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -23,6 +24,15 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 const CANCELLATION_WRAP_UP: Duration = Duration::from_secs(30);
 const MAX_REGISTRATION_TOKEN_BYTES: u64 = 4096;
+
+pub struct ChimeraExecution;
+
+#[async_trait]
+impl ExecutionBackend for ChimeraExecution {
+    async fn run(&self, spec: WorkerSpec, shutdown: CancellationToken) -> Result<()> {
+        run_worker(spec, shutdown).await
+    }
+}
 
 /// Runs one persistent Chimera runner in a worker container. Callers must provide
 /// container isolation and keep the state directory and token private to this worker.

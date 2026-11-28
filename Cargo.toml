@@ -46,6 +46,7 @@ echidnad-core.workspace = true
 echidnad-docker = { path = "crates/echidnad-docker", optional = true }
 echidnad-github = { path = "crates/echidnad-github", optional = true }
 echidnad-runnerd = { path = "crates/echidnad-runnerd", optional = true }
+getrandom = "0.4"
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

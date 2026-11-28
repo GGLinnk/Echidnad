@@ -38,6 +38,7 @@ async fn start_worker(path: PathBuf) -> Result<()> {
     #[cfg(feature = "chimera")]
     {
         use anyhow::Context;
+        use echidnad_core::ExecutionBackend;
         use tokio::signal;
         use tokio_util::sync::CancellationToken;
 
@@ -53,7 +54,7 @@ async fn start_worker(path: PathBuf) -> Result<()> {
             }
             background.cancel();
         });
-        echidnad_chimera::run_worker(spec, shutdown).await
+        echidnad_chimera::ChimeraExecution.run(spec, shutdown).await
     }
     #[cfg(not(feature = "chimera"))]
     {

@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+async-trait = "0.1"
 chimera = { git = "https://github.com/quinck-io/chimera", version = "0.5.2" }
 echidnad-core.workspace = true
 tokio = { workspace = true, features = ["process"] }

@@ -1,6 +1,11 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -12,12 +17,16 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use echidnad_core::ManagedWorker;
+use echidnad_core::{HostCapacity, ManagedWorker, WorkerImageStatus};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, Semaphore},
+    time::{Instant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -27,11 +36,17 @@ use crate::{
 
 const OPENAPI: &str = include_str!("../docs/openapi.yaml");
 const LOCKFILE: &str = include_str!("../Cargo.lock");
+const CAPABILITY_REFRESH: Duration = Duration::from_secs(15);
+const CAPABILITY_DEADLINE: Duration = Duration::from_secs(6);
+const CAPABILITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPABILITY_REQUESTS: usize = 20;
 
 struct ApiState {
     manager: Arc<Manager>,
     ready: Arc<AtomicBool>,
     versions: Versions,
+    runtime: Mutex<Option<(Instant, RuntimeObservation)>>,
+    mutation: Arc<Semaphore>,
 }
 
 pub async fn serve(
@@ -64,6 +79,8 @@ pub async fn serve(
             manager,
             ready,
             versions: build_versions()?,
+            runtime: Mutex::new(None),
+            mutation: Arc::new(Semaphore::new(1)),
         }));
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown.cancelled_owned())
@@ -200,6 +217,20 @@ async fn versions(State(state): State<Arc<ApiState>>) -> Json<Value> {
 }
 
 async fn capabilities(State(state): State<Arc<ApiState>>) -> Json<Value> {
+    let runtime = match state.runtime.try_lock() {
+        Ok(mut cache) => {
+            if let Some((cached_at, observation)) = &*cache
+                && cached_at.elapsed() < CAPABILITY_REFRESH
+            {
+                observation.clone()
+            } else {
+                let observation = observe_runtime(&state.manager).await;
+                *cache = Some((Instant::now(), observation.clone()));
+                observation
+            }
+        }
+        Err(_) => RuntimeObservation::unverified(&state.manager.config.pools),
+    };
     Json(json!({
         "ready": state.ready.load(Ordering::Acquire),
         "backends": {
@@ -231,7 +262,142 @@ async fn capabilities(State(state): State<Arc<ApiState>>) -> Json<Value> {
             "amd64": "unverified",
             "arm64": "unverified",
         },
+        "runtime": runtime,
     }))
+}
+
+#[derive(Clone, Serialize)]
+struct RuntimeObservation {
+    docker: Observation,
+    cpu_memory_limits: Observation,
+    host: Option<HostCapacity>,
+    pools: Vec<PoolObservation>,
+}
+
+impl RuntimeObservation {
+    fn unverified(pools: &[Pool]) -> Self {
+        Self {
+            docker: Observation::Unverified,
+            cpu_memory_limits: Observation::Unverified,
+            host: None,
+            pools: pools
+                .iter()
+                .map(|pool| PoolObservation {
+                    pool: pool.name.clone(),
+                    github_runner_inventory: Observation::Unverified,
+                    image: ImageObservation::Unverified,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct PoolObservation {
+    pool: String,
+    github_runner_inventory: Observation,
+    image: ImageObservation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Observation {
+    Supported,
+    Unavailable,
+    Unverified,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ImageObservation {
+    Ready,
+    Missing,
+    IncompatibleArchitecture,
+    Unavailable,
+    Unverified,
+}
+
+struct RuntimeProbe {
+    deadline: Instant,
+    remaining: usize,
+}
+
+impl RuntimeProbe {
+    async fn run<T>(&mut self, check: impl Future<Output = Result<T>>) -> (Observation, Option<T>) {
+        let now = Instant::now();
+        if self.remaining == 0 || now >= self.deadline {
+            return (Observation::Unverified, None);
+        }
+        self.remaining -= 1;
+        let deadline = self.deadline.min(now + CAPABILITY_REQUEST_TIMEOUT);
+        match timeout_at(deadline, check).await {
+            Ok(Ok(result)) => (Observation::Supported, Some(result)),
+            _ => (Observation::Unavailable, None),
+        }
+    }
+}
+
+async fn observe_runtime(manager: &Manager) -> RuntimeObservation {
+    let mut probe = RuntimeProbe {
+        deadline: Instant::now() + CAPABILITY_DEADLINE,
+        remaining: CAPABILITY_REQUESTS,
+    };
+    let (docker, host) = probe.run(manager.docker.host_capacity()).await;
+    let mut github = HashMap::new();
+    let mut images = HashMap::new();
+    let mut pools = Vec::with_capacity(manager.config.pools.len());
+    for pool in &manager.config.pools {
+        let github_runner_inventory = if let Some(&observed) = github.get(&pool.target) {
+            observed
+        } else {
+            let (observed, _) = probe.run(manager.github.runners(&pool.target)).await;
+            github.insert(&pool.target, observed);
+            observed
+        };
+        let image = match host {
+            Some(host)
+                if pool
+                    .architecture
+                    .is_some_and(|arch| arch != host.architecture) =>
+            {
+                ImageObservation::IncompatibleArchitecture
+            }
+            Some(host) => {
+                if let Some(&observed) = images.get(pool.worker_image.as_str()) {
+                    observed
+                } else {
+                    let check = manager
+                        .docker
+                        .worker_image_status(&pool.worker_image, host.architecture);
+                    let (status, image) = probe.run(check).await;
+                    let observed = match (status, image) {
+                        (_, Some(WorkerImageStatus::Ready)) => ImageObservation::Ready,
+                        (_, Some(WorkerImageStatus::Missing)) => ImageObservation::Missing,
+                        (Observation::Unavailable, None) => ImageObservation::Unavailable,
+                        (_, None) => ImageObservation::Unverified,
+                    };
+                    images.insert(pool.worker_image.as_str(), observed);
+                    observed
+                }
+            }
+            None => ImageObservation::Unverified,
+        };
+        pools.push(PoolObservation {
+            pool: pool.name.clone(),
+            github_runner_inventory,
+            image,
+        });
+    }
+    RuntimeObservation {
+        docker,
+        cpu_memory_limits: if host.is_some() {
+            Observation::Supported
+        } else {
+            Observation::Unverified
+        },
+        host,
+        pools,
+    }
 }
 
 async fn config(State(state): State<Arc<ApiState>>) -> Json<Value> {
@@ -280,13 +446,19 @@ async fn doctor(State(state): State<Arc<ApiState>>) -> Json<Vec<crate::Check>> {
 }
 
 async fn reconcile(State(state): State<Arc<ApiState>>) -> ApiResult<Json<Reconciliation>> {
-    tokio::spawn(async move { state.manager.reconcile().await })
-        .await
-        .map_err(|_| ApiError::internal())?
-        .map(Json)
-        .map_err(|_| {
-            ApiError::unavailable("Reconciliation could not complete. Run echidnad doctor.")
-        })
+    let permit = state
+        .mutation
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::busy())?;
+    tokio::spawn(async move {
+        let _permit = permit;
+        state.manager.reconcile().await
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map(Json)
+    .map_err(|_| ApiError::unavailable("Reconciliation could not complete. Run echidnad doctor."))
 }
 
 async fn cleanup(
@@ -306,7 +478,15 @@ async fn cleanup(
             "Provide the exact worker name from the inventory",
         ));
     }
-    tokio::spawn(async move { state.manager.cleanup(&name).await })
+    let permit = state
+        .mutation
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::busy())?;
+    tokio::spawn(async move {
+        let _permit = permit;
+        state.manager.cleanup(&name).await
+    })
         .await
         .map_err(|_| ApiError::internal())?
         .map_err(|_| {
@@ -348,6 +528,14 @@ impl ApiError {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message)
     }
 
+    fn busy() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "mutation_in_progress",
+            "A manual reconciliation or cleanup is already in progress",
+        )
+    }
+
     fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -371,6 +559,30 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[tokio::test]
+    async fn runtime_probe_distinguishes_failure_from_exhausted_budget() {
+        let mut probe = RuntimeProbe {
+            deadline: Instant::now() + CAPABILITY_DEADLINE,
+            remaining: 2,
+        };
+        assert_eq!(
+            probe.run(async { Ok(7) }).await,
+            (Observation::Supported, Some(7))
+        );
+        assert_eq!(
+            probe
+                .run(async { anyhow::bail!("private upstream error") })
+                .await,
+            (Observation::Unavailable, None::<()>)
+        );
+        assert_eq!(
+            probe
+                .run(async { panic!("exhausted probes must not be polled") })
+                .await,
+            (Observation::Unverified, None::<()>)
+        );
+    }
 
     #[test]
     fn accepts_only_one_matching_bearer_token() {

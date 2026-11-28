@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File, OpenOptions},
     sync::Arc,
     time::{Duration, Instant},
@@ -9,7 +9,8 @@ use anyhow::{Context, Result, ensure};
 use echidnad_core::{
     Architecture, DemandDiscovery, GitHubRunners, GitHubTarget, HostCapacity, ManagedWorker,
     Placement, ProvisioningBackend, REGISTRATION_TOKEN_PATH, Resources, RunnerRecord,
-    SchedulingBackend, SchedulingInput, WORKER_STATE_DIR, WorkerPhase, WorkerRequest, WorkerSpec,
+    RunnerRegistrationAuth, SchedulingBackend, SchedulingInput, WORKER_STATE_DIR,
+    WorkerImageStatus, WorkerPhase, WorkerRequest, WorkerSpec,
 };
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -22,6 +23,7 @@ pub struct Manager {
     pub config: Config,
     pub docker: Arc<dyn ProvisioningBackend>,
     pub github: Arc<dyn GitHubRunners>,
+    auth: Arc<dyn RunnerRegistrationAuth>,
     pub demand: Arc<dyn DemandDiscovery>,
     pub scheduler: Arc<dyn SchedulingBackend>,
     mutations: Mutex<HashMap<String, Circuit>>,
@@ -65,9 +67,18 @@ pub struct Plan {
     workers: Vec<ManagedWorker>,
     input: SchedulingInput,
     pub create: Vec<Placement>,
+    images_to_pull: Vec<String>,
     blocked: Vec<Decision>,
     unmatched_jobs: u32,
     minimums_online: bool,
+}
+
+impl Plan {
+    pub(crate) fn blockers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.blocked
+            .iter()
+            .map(|entry| (entry.pool.as_str(), entry.reason.as_str()))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -95,6 +106,7 @@ impl Manager {
         config: Config,
         docker: Arc<dyn ProvisioningBackend>,
         github: Arc<dyn GitHubRunners>,
+        auth: Arc<dyn RunnerRegistrationAuth>,
         demand: Arc<dyn DemandDiscovery>,
         scheduler: Arc<dyn SchedulingBackend>,
     ) -> Self {
@@ -102,6 +114,7 @@ impl Manager {
             config,
             docker,
             github,
+            auth,
             demand,
             scheduler,
             mutations: Mutex::new(HashMap::new()),
@@ -167,27 +180,42 @@ impl Manager {
 
         let mut pools = Vec::new();
         let mut blocked = Vec::new();
-        let mut runner_records = HashMap::<GitHubTarget, Vec<RunnerRecord>>::new();
+        let mut missing_images = HashMap::new();
+        let mut runner_records = HashMap::<GitHubTarget, Option<Vec<RunnerRecord>>>::new();
         let mut jobs = Vec::new();
         let mut polled_targets = HashSet::new();
+        let mut unavailable_demand = HashSet::new();
         let mut idle_slots = Vec::new();
         let mut minimums_online = true;
         for pool in &self.config.pools {
             let pool_workers = workers.iter().filter(|worker| worker.pool == pool.name);
             let mut existing = 0_u32;
             let mut unresolved = false;
-            let mut pool_idle = 0_u32;
+            let mut pool_idle = Vec::new();
             let mut online = 0_u32;
             let architecture = pool.architecture.unwrap_or(host.architecture);
-            if !runner_records.contains_key(&pool.target) {
-                let records = self
-                    .github
-                    .runners(&pool.target)
-                    .await
-                    .with_context(|| format!("listing GitHub runners for {}", pool.target))?;
-                runner_records.insert(pool.target.clone(), records);
-            }
-            let records = &runner_records[&pool.target];
+            let labels = pool_labels(pool, architecture);
+            let records = match runner_records.entry(pool.target.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let records = match self.github.runners(&pool.target).await {
+                        Ok(records) => Some(records),
+                        Err(error) => {
+                            tracing::warn!(target = %pool.target, %error, "GitHub runner listing failed");
+                            None
+                        }
+                    };
+                    entry.insert(records)
+                }
+            };
+            let Some(records) = records else {
+                minimums_online = false;
+                blocked.push(Decision {
+                    pool: pool.name.clone(),
+                    reason: "GitHub runner inventory unavailable; check target access with echidnad doctor".into(),
+                });
+                continue;
+            };
             for worker in pool_workers {
                 if worker.phase != WorkerPhase::Running || worker.target != pool.target {
                     unresolved = true;
@@ -198,9 +226,9 @@ impl Manager {
                     .iter()
                     .find(|record| record.name == worker.name && record.online)
                 {
-                    online += 1;
+                    online += u32::from(labels_cover(&record.labels, &labels));
                     if !record.busy {
-                        pool_idle += 1;
+                        pool_idle.push(record.labels.clone());
                     }
                 }
             }
@@ -220,29 +248,48 @@ impl Manager {
                 });
                 continue;
             }
-            if let Err(error) = self
-                .docker
-                .image_ready(&pool.worker_image, architecture)
-                .await
-            {
+            if online < pool.minimum && existing >= pool.maximum {
                 blocked.push(Decision {
                     pool: pool.name.clone(),
-                    reason: "worker image unavailable or incompatible; pre-pull a supported image and run doctor".into(),
+                    reason: "pool is at capacity with fewer online runners carrying the configured labels than its minimum; inspect worker logs and GitHub runner labels".into(),
                 });
-                tracing::warn!(pool = %pool.name, %error, "worker image check failed");
-                continue;
+            }
+            match self
+                .docker
+                .worker_image_status(&pool.worker_image, architecture)
+                .await
+            {
+                Ok(WorkerImageStatus::Ready) => {}
+                Ok(WorkerImageStatus::Missing) => {
+                    missing_images.insert(pool.name.as_str(), pool.worker_image.as_str());
+                }
+                Err(error) => {
+                    blocked.push(Decision {
+                        pool: pool.name.clone(),
+                        reason: "worker image could not be inspected or is incompatible; use echidnad doctor".into(),
+                    });
+                    tracing::warn!(pool = %pool.name, %error, "worker image check failed");
+                    continue;
+                }
             }
             if pool.autoscale && polled_targets.insert(pool.target.clone()) {
-                jobs.extend(
-                    self.demand
-                        .queued_jobs(&pool.target)
-                        .await
-                        .with_context(|| format!("discovering queued jobs for {}", pool.target))?,
-                );
+                match self.demand.queued_jobs(&pool.target).await {
+                    Ok(queued) => jobs.extend(queued),
+                    Err(error) => {
+                        tracing::warn!(target = %pool.target, %error, "GitHub job discovery failed");
+                        unavailable_demand.insert(pool.target.clone());
+                    }
+                }
+            }
+            if pool.autoscale && unavailable_demand.contains(&pool.target) {
+                blocked.push(Decision {
+                    pool: pool.name.clone(),
+                    reason: "GitHub queued-job observations unavailable; check Actions read permission or rate limit with echidnad doctor".into(),
+                });
             }
             pools.push(echidnad_core::PoolDemand {
                 pool: pool.name.clone(),
-                labels: pool_labels(pool, architecture),
+                labels,
                 minimum: pool.minimum,
                 maximum: pool.maximum,
                 existing,
@@ -268,23 +315,33 @@ impl Manager {
                                 && custom.eq_ignore_ascii_case(label)
                         })
                     })
-                    && job.labels.iter().all(|label| {
-                        pools[index]
-                            .labels
-                            .iter()
-                            .any(|available| label.eq_ignore_ascii_case(available))
-                    })
+                    && labels_cover(&pools[index].labels, &job.labels)
             };
-            let idle = (0..pools.len()).find(|&index| eligible(index) && idle_slots[index].1 > 0);
-            if let Some(index) = idle {
-                idle_slots[index].1 -= 1;
+            let idle = (0..pools.len())
+                .filter(|&index| eligible(index))
+                .find_map(|index| {
+                    idle_slots[index]
+                        .1
+                        .iter()
+                        .position(|labels| labels_cover(labels, &job.labels))
+                        .map(|position| (index, position))
+                });
+            if let Some((index, position)) = idle {
+                idle_slots[index].1.swap_remove(position);
                 continue;
             }
-            let placement = (0..pools.len()).find(|&index| {
+            let mut candidates = (0..pools.len()).filter(|&index| {
                 eligible(index)
                     && pools[index].queued
                         < pools[index].maximum.saturating_sub(pools[index].existing)
             });
+            let placement = candidates
+                .clone()
+                .find(|&index| {
+                    pools[index].resources.cpu_millis <= available.cpu_millis
+                        && pools[index].resources.memory_bytes <= available.memory_bytes
+                })
+                .or_else(|| candidates.next());
             if let Some(index) = placement {
                 pools[index].queued += 1;
             } else {
@@ -305,11 +362,19 @@ impl Manager {
             .plan(&input)
             .context("planning worker placements")?;
         check_placement_limits(&input, &create)?;
+        let images_to_pull = create
+            .iter()
+            .filter_map(|placement| missing_images.get(placement.pool.as_str()).copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(String::from)
+            .collect();
         Ok(Plan {
             host,
             workers,
             input,
             create,
+            images_to_pull,
             blocked,
             unmatched_jobs,
             minimums_online,
@@ -372,8 +437,12 @@ impl Manager {
             architecture: pool.architecture.unwrap_or(host_architecture),
             resources: pool.resources,
         };
+        self.docker
+            .prepare_worker_image(&request.image, request.architecture)
+            .await
+            .context("preparing the worker image before registration")?;
         let token = self
-            .github
+            .auth
             .registration_token(&pool.target)
             .await
             .context("minting a worker registration token")?;
@@ -429,6 +498,14 @@ fn pool_labels(pool: &Pool, architecture: Architecture) -> Vec<String> {
         .collect()
 }
 
+fn labels_cover(available: &[String], required: &[String]) -> bool {
+    required.iter().all(|label| {
+        available
+            .iter()
+            .any(|available| label.eq_ignore_ascii_case(available))
+    })
+}
+
 fn check_placement_limits(input: &SchedulingInput, placements: &[Placement]) -> Result<()> {
     ensure!(
         count_u32(placements.len()) <= input.remaining_workers,
@@ -459,125 +536,6 @@ fn check_placement_limits(input: &SchedulingInput, placements: &[Placement]) -> 
 mod tests {
     use super::*;
     use echidnad_core::PoolDemand;
-
-    #[cfg(all(feature = "docker", feature = "github", feature = "runnerd"))]
-    #[tokio::test]
-    async fn dry_run_preserves_external_state_and_excludes_offline_idle_capacity() -> Result<()> {
-        use std::path::Path;
-
-        use crate::config::{Trust, worker_resources};
-        use async_trait::async_trait;
-        use echidnad_core::QueuedJob;
-        use secrecy::SecretString;
-
-        struct Fixture {
-            target: GitHubTarget,
-        }
-
-        #[async_trait]
-        impl ProvisioningBackend for Fixture {
-            async fn host_capacity(&self) -> Result<HostCapacity> {
-                Ok(HostCapacity {
-                    architecture: Architecture::Amd64,
-                    total: Resources {
-                        cpu_millis: 4_000,
-                        memory_bytes: 4_294_967_296,
-                    },
-                    free_memory_bytes: None,
-                    free_disk_bytes: None,
-                })
-            }
-
-            async fn workers(&self) -> Result<Vec<ManagedWorker>> {
-                Ok(vec![ManagedWorker {
-                    id: "worker-id".into(),
-                    name: "echidnad-fixture".into(),
-                    pool: "main".into(),
-                    target: self.target.clone(),
-                    phase: WorkerPhase::Running,
-                    resources: worker_resources(),
-                }])
-            }
-
-            async fn create(&self, _: &WorkerRequest, _: &str) -> Result<ManagedWorker> {
-                panic!("dry-run must not create workers");
-            }
-
-            async fn remove_inactive(&self, _: &ManagedWorker) -> Result<()> {
-                panic!("dry-run must not remove workers");
-            }
-
-            async fn image_ready(&self, _: &str, _: Architecture) -> Result<()> {
-                Ok(())
-            }
-        }
-
-        #[async_trait]
-        impl GitHubRunners for Fixture {
-            async fn runners(&self, _: &GitHubTarget) -> Result<Vec<RunnerRecord>> {
-                Ok(vec![RunnerRecord {
-                    id: 1,
-                    name: "echidnad-fixture".into(),
-                    online: false,
-                    busy: false,
-                    labels: vec!["test".into()],
-                }])
-            }
-
-            async fn registration_token(&self, _: &GitHubTarget) -> Result<SecretString> {
-                panic!("dry-run must not mint credentials");
-            }
-
-            async fn delete_runner(&self, _: &GitHubTarget, _: u64) -> Result<()> {
-                panic!("dry-run must not delete GitHub runners");
-            }
-        }
-
-        #[async_trait]
-        impl DemandDiscovery for Fixture {
-            async fn queued_jobs(&self, _: &GitHubTarget) -> Result<Vec<QueuedJob>> {
-                let job = QueuedJob {
-                    id: 2,
-                    target: self.target.clone(),
-                    labels: vec!["SELF-HOSTED".into(), "test".into()],
-                };
-                Ok(vec![job.clone(), job])
-            }
-        }
-
-        let target = GitHubTarget::parse("org/private")?;
-        let mut config = Config::default();
-        let temp = tempfile::tempdir()?;
-        config.state.directory = temp.path().join(Path::new("never-created"));
-        config.pools.push(Pool {
-            name: "main".into(),
-            target: target.clone(),
-            labels: vec!["test".into()],
-            lifecycle: echidnad_core::Lifecycle::Persistent,
-            trust: Trust::Trusted,
-            minimum: 1,
-            maximum: 2,
-            autoscale: true,
-            worker_image: crate::config::worker_image(),
-            architecture: None,
-            resources: worker_resources(),
-        });
-        config.validate()?;
-        let fixture = Arc::new(Fixture { target });
-        let manager = Manager::new(
-            config,
-            fixture.clone(),
-            fixture.clone(),
-            fixture,
-            Arc::new(echidnad_runnerd::RunnerdScheduler),
-        );
-        let plan = manager.plan().await?;
-        assert_eq!(plan.create.len(), 1);
-        assert_eq!(plan.input.pools[0].queued, 1);
-        assert!(!plan.minimums_online);
-        assert!(!manager.config.state.directory.exists());
-        Ok(())
-    }
 
     #[test]
     fn placement_validation_checks_budget_across_multiple_pools() {
@@ -620,5 +578,287 @@ mod tests {
         assert_eq!(circuit.reason(2), Some("provisioning circuit is open"));
         circuit.retry_at = Some(Instant::now());
         assert_eq!(circuit.reason(2), None);
+    }
+}
+
+#[cfg(all(test, feature = "docker", feature = "github", feature = "runnerd"))]
+mod observation_tests {
+    use super::*;
+    use crate::config::{Trust, worker_image};
+    use async_trait::async_trait;
+    use echidnad_core::{Lifecycle, QueuedJob};
+    use secrecy::SecretString;
+
+    const MIB: u64 = 1024 * 1024;
+    struct Fixture {
+        cpu: u64,
+        workers: Vec<ManagedWorker>,
+        runners: HashMap<GitHubTarget, Vec<RunnerRecord>>,
+        jobs: Vec<QueuedJob>,
+        bad_runners: Option<GitHubTarget>,
+        bad_demand: Option<GitHubTarget>,
+        image_missing: bool,
+    }
+
+    #[async_trait]
+    impl ProvisioningBackend for Fixture {
+        async fn host_capacity(&self) -> Result<HostCapacity> {
+            Ok(HostCapacity {
+                architecture: Architecture::Amd64,
+                total: Resources {
+                    cpu_millis: self.cpu,
+                    memory_bytes: 2048 * MIB,
+                },
+                free_memory_bytes: None,
+                free_disk_bytes: None,
+            })
+        }
+        async fn workers(&self) -> Result<Vec<ManagedWorker>> {
+            Ok(self.workers.clone())
+        }
+        async fn create(&self, _: &WorkerRequest, _: &str) -> Result<ManagedWorker> {
+            panic!("dry-run")
+        }
+        async fn remove_inactive(&self, _: &ManagedWorker) -> Result<()> {
+            panic!("dry-run")
+        }
+        async fn image_ready(&self, _: &str, _: Architecture) -> Result<()> {
+            Ok(())
+        }
+
+        async fn worker_image_status(&self, _: &str, _: Architecture) -> Result<WorkerImageStatus> {
+            Ok(if self.image_missing {
+                WorkerImageStatus::Missing
+            } else {
+                WorkerImageStatus::Ready
+            })
+        }
+
+        async fn prepare_worker_image(&self, _: &str, _: Architecture) -> Result<()> {
+            anyhow::bail!("image pull failed in fixture")
+        }
+    }
+
+    #[async_trait]
+    impl GitHubRunners for Fixture {
+        async fn runners(&self, target: &GitHubTarget) -> Result<Vec<RunnerRecord>> {
+            ensure!(
+                Some(target) != self.bad_runners.as_ref(),
+                "fixture permissions error"
+            );
+            Ok(self.runners.get(target).cloned().unwrap_or_default())
+        }
+        async fn delete_runner(&self, _: &GitHubTarget, _: u64) -> Result<()> {
+            panic!("dry-run")
+        }
+    }
+
+    #[async_trait]
+    impl RunnerRegistrationAuth for Fixture {
+        async fn registration_token(&self, _: &GitHubTarget) -> Result<SecretString> {
+            panic!("dry-run")
+        }
+    }
+
+    #[async_trait]
+    impl DemandDiscovery for Fixture {
+        async fn queued_jobs(&self, target: &GitHubTarget) -> Result<Vec<QueuedJob>> {
+            ensure!(
+                Some(target) != self.bad_demand.as_ref(),
+                "fixture demand discovery error"
+            );
+            Ok(self
+                .jobs
+                .iter()
+                .filter(|job| &job.target == target)
+                .cloned()
+                .collect())
+        }
+    }
+
+    fn pool(name: &str, target: &str, cpu: u64, maximum: u32, autoscale: bool) -> Pool {
+        Pool {
+            name: name.into(),
+            target: GitHubTarget::parse(target).unwrap(),
+            resources: Resources {
+                cpu_millis: cpu,
+                memory_bytes: 128 * MIB,
+            },
+            labels: vec!["ci".into()],
+            lifecycle: Lifecycle::Persistent,
+            trust: Trust::Trusted,
+            minimum: 1,
+            maximum,
+            autoscale,
+            architecture: None,
+            worker_image: worker_image(),
+        }
+    }
+
+    impl Fixture {
+        fn new(cpu: u64) -> Self {
+            Self {
+                cpu,
+                workers: Vec::new(),
+                runners: HashMap::new(),
+                jobs: Vec::new(),
+                bad_runners: None,
+                bad_demand: None,
+                image_missing: false,
+            }
+        }
+        fn add_worker(&mut self, pool: &Pool, labels: &[&str], online: bool, busy: bool) {
+            let name = format!("worker-{}", pool.name);
+            self.workers.push(ManagedWorker {
+                id: name.clone(),
+                name: name.clone(),
+                pool: pool.name.clone(),
+                target: pool.target.clone(),
+                phase: WorkerPhase::Running,
+                resources: pool.resources,
+            });
+            let id = self.workers.len() as u64;
+            self.runners
+                .entry(pool.target.clone())
+                .or_default()
+                .push(RunnerRecord {
+                    id,
+                    name,
+                    online,
+                    busy,
+                    labels: labels.iter().map(|label| (*label).into()).collect(),
+                });
+        }
+        fn add_job(&mut self, target: &GitHubTarget) {
+            self.jobs.push(QueuedJob {
+                id: 1,
+                target: target.clone(),
+                labels: vec!["self-hosted".into(), "ci".into()],
+            });
+        }
+        fn manager(self, pools: Vec<Pool>) -> Manager {
+            let fixture = Arc::new(self);
+            let config = Config {
+                pools,
+                ..Config::default()
+            };
+            config.validate().unwrap();
+            Manager::new(
+                config,
+                fixture.clone(),
+                fixture.clone(),
+                fixture.clone(),
+                fixture,
+                Arc::new(echidnad_runnerd::RunnerdScheduler),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_image_is_planned_without_pull_and_failed_pull_precedes_registration()
+    -> Result<()> {
+        let mut fixture = Fixture::new(2000);
+        fixture.image_missing = true;
+        let pool = pool("linux", "example/project", 1000, 1, false);
+        let image = pool.worker_image.clone();
+        let manager = fixture.manager(vec![pool]);
+        let dry_run = manager.plan().await?;
+        assert_eq!(dry_run.images_to_pull, [image]);
+        assert_eq!(dry_run.create.len(), 1);
+        let live = manager.reconcile().await?;
+        assert!(live.started.is_empty());
+        assert_eq!(live.errors.len(), 1);
+        assert_eq!(
+            live.errors[0].reason,
+            "preparing the worker image before registration"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_runner_listing_does_not_block_unrelated_pool() -> Result<()> {
+        let healthy = pool("healthy", "owner/healthy", 100, 1, false);
+        let failing = pool("failing", "owner/failing", 100, 1, false);
+        let mut fixture = Fixture::new(1_000);
+        fixture.bad_runners = Some(failing.target.clone());
+        let plan = fixture.manager(vec![healthy, failing]).plan().await?;
+        assert_eq!(plan.create[0].pool, "healthy");
+        assert!(plan.blockers().any(|(pool, _)| pool == "failing"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_demand_does_not_block_unrelated_fixed_minimum() -> Result<()> {
+        let healthy = pool("healthy", "owner/healthy", 100, 1, false);
+        let failing = pool("failing", "owner/failing", 100, 2, true);
+        let mut fixture = Fixture::new(1_000);
+        fixture.bad_demand = Some(failing.target.clone());
+        let plan = fixture.manager(vec![healthy, failing]).plan().await?;
+        assert_eq!(plan.create[0].pool, "healthy");
+        assert!(plan.blockers().any(|(pool, _)| pool == "failing"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_live_runner_labels_are_not_idle_capacity() -> Result<()> {
+        let pool = pool("main", "owner/main", 100, 2, true);
+        let mut fixture = Fixture::new(1_000);
+        fixture.add_worker(&pool, &["self-hosted", "different-label"], true, false);
+        fixture.add_job(&pool.target);
+        let plan = fixture.manager(vec![pool]).plan().await?;
+        assert_eq!(plan.input.pools[0].queued, 1);
+        assert_eq!(plan.create.len(), 1);
+        assert!(!plan.minimums_online);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_pools_place_demand_on_the_only_feasible_pool() -> Result<()> {
+        let expensive = pool("expensive", "owner/main", 1_500, 2, true);
+        let affordable = pool("affordable", "owner/main", 500, 2, true);
+        let mut fixture = Fixture::new(2_500);
+        fixture.add_worker(&expensive, &["self-hosted", "ci"], true, true);
+        fixture.add_worker(&affordable, &["self-hosted", "ci"], true, true);
+        fixture.add_job(&expensive.target);
+        let plan = fixture.manager(vec![expensive, affordable]).plan().await?;
+        assert_eq!(
+            plan.create.first().map(|placement| placement.pool.as_str()),
+            Some("affordable")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_container_at_maximum_reports_an_actionable_blocker() -> Result<()> {
+        let pool = pool("stuck", "owner/main", 100, 1, false);
+        let mut fixture = Fixture::new(1_000);
+        fixture.add_worker(&pool, &["self-hosted", "ci"], false, false);
+        let plan = fixture.manager(vec![pool]).plan().await?;
+        assert!(!plan.minimums_online);
+        assert!(plan.create.is_empty());
+        assert!(
+            !plan.blocked.is_empty(),
+            "unhealthy fixed-size pool has no diagnostic"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dry_run_preserves_external_state_and_deduplicates_jobs() -> Result<()> {
+        let pool = pool("main", "owner/main", 100, 3, true);
+        let mut fixture = Fixture::new(1_000);
+        fixture.add_worker(&pool, &["SELF-HOSTED", "Linux", "X64", "CI"], true, false);
+        fixture.add_job(&pool.target);
+        fixture.jobs.push(fixture.jobs[0].clone());
+        let mut manager = fixture.manager(vec![pool]);
+        let temp = tempfile::tempdir()?;
+        manager.config.state.directory = temp.path().join("manager-state");
+
+        let plan = manager.plan().await?;
+        assert!(plan.create.is_empty());
+        assert_eq!(plan.input.pools[0].queued, 0);
+        assert!(plan.minimums_online);
+        assert!(!manager.config.state.directory.exists());
+        Ok(())
     }
 }

@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 pub const WORKER_SPEC_PATH: &str = "/run/echidnad/worker.toml";
 pub const REGISTRATION_TOKEN_PATH: &str = "/run/echidnad/registration-token";
@@ -109,6 +110,12 @@ pub struct WorkerSpec {
     pub registration_token_file: PathBuf,
 }
 
+/// Executes a worker specification inside its assigned isolation boundary.
+#[async_trait]
+pub trait ExecutionBackend: Send + Sync {
+    async fn run(&self, spec: WorkerSpec, shutdown: CancellationToken) -> Result<()>;
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resources {
@@ -202,6 +209,12 @@ pub struct HostCapacity {
     pub free_disk_bytes: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerImageStatus {
+    Ready,
+    Missing,
+}
+
 #[async_trait]
 pub trait ProvisioningBackend: Send + Sync {
     async fn host_capacity(&self) -> Result<HostCapacity>;
@@ -209,6 +222,21 @@ pub trait ProvisioningBackend: Send + Sync {
     async fn create(&self, request: &WorkerRequest, token: &str) -> Result<ManagedWorker>;
     async fn remove_inactive(&self, worker: &ManagedWorker) -> Result<()>;
     async fn image_ready(&self, image: &str, architecture: Architecture) -> Result<()>;
+
+    /// Inspect the worker image without downloading it.
+    async fn worker_image_status(
+        &self,
+        image: &str,
+        architecture: Architecture,
+    ) -> Result<WorkerImageStatus> {
+        self.image_ready(image, architecture).await?;
+        Ok(WorkerImageStatus::Ready)
+    }
+
+    /// Make the image ready immediately before provisioning.
+    async fn prepare_worker_image(&self, image: &str, architecture: Architecture) -> Result<()> {
+        self.image_ready(image, architecture).await
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -230,8 +258,13 @@ pub struct QueuedJob {
 #[async_trait]
 pub trait GitHubRunners: Send + Sync {
     async fn runners(&self, target: &GitHubTarget) -> Result<Vec<RunnerRecord>>;
-    async fn registration_token(&self, target: &GitHubTarget) -> Result<SecretString>;
     async fn delete_runner(&self, target: &GitHubTarget, id: u64) -> Result<()>;
+}
+
+/// Issues a bootstrap credential scoped to the worker's GitHub target.
+#[async_trait]
+pub trait RunnerRegistrationAuth: Send + Sync {
+    async fn registration_token(&self, target: &GitHubTarget) -> Result<SecretString>;
 }
 
 #[async_trait]

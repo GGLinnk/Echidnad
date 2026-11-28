@@ -1,55 +1,39 @@
-name: echidnad
-
 services:
   manager:
     image: ${ECHIDNAD_MANAGER_IMAGE:-ghcr.io/gglinnk/echidnad:0.1.0}
-    command: ["--config", "/etc/echidnad/echidnad.toml", "serve"]
+    command: ["serve"]
     init: true
     restart: unless-stopped
-    read_only: true
     cap_drop: [ALL]
-    # Compose mounts secret source files with their original UID and mode.
-    cap_add: [DAC_READ_SEARCH]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ECHIDNAD_BOOTSTRAP_TARGET: ${ECHIDNAD_BOOTSTRAP_TARGET:?set the GitHub owner/repository or organization}
+      ECHIDNAD_BOOTSTRAP_POLICY: ${ECHIDNAD_BOOTSTRAP_POLICY:?explicitly select trusted-persistent}
+      ECHIDNAD_BOOTSTRAP_WORKER_IMAGE: ${ECHIDNAD_WORKER_IMAGE:-ghcr.io/gglinnk/echidnad-worker:0.1.0}
+      ECHIDNAD_DOCKER_INSTANCE: ${ECHIDNAD_DOCKER_INSTANCE:-${COMPOSE_PROJECT_NAME:-echidnad}}
     volumes:
-      - type: bind
-        source: ${ECHIDNAD_CONFIG_PATH:-./echidnad.toml}
-        target: /etc/echidnad/echidnad.toml
-        read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${ECHIDNAD_DOCKER_SOCKET:-/var/run/docker.sock}
         target: /var/run/docker.sock
         bind:
           create_host_path: false
-      - type: volume
-        source: state
-        target: /var/lib/echidnad
+      - state:/var/lib/echidnad
     secrets:
-      - github_token
-      - management_token
+      - source: github_token
+        mode: 0400
     tmpfs:
       - /tmp:mode=1777,nosuid,nodev,noexec,size=16m
     healthcheck:
-      test: ["CMD", "/usr/local/bin/echidnad", "--config", "/etc/echidnad/echidnad.toml", "health"]
+      test: ["CMD", "echidnad", "health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
     stop_grace_period: 30s
 
-  worker-image:
-    image: ${ECHIDNAD_WORKER_IMAGE:-ghcr.io/gglinnk/echidnad-worker:0.1.0}
-    profiles: [tools]
-    command: ["--version"]
-    network_mode: none
-
 secrets:
   github_token:
-    file: ${ECHIDNAD_GITHUB_SECRET_PATH:-./secrets/github-token}
-  management_token:
-    file: ${ECHIDNAD_MANAGEMENT_SECRET_PATH:-./secrets/management-token}
+    environment: ECHIDNAD_GITHUB_PAT
 
 volumes:
   state:

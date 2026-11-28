@@ -16,6 +16,8 @@ The manager and worker use separate Cargo workspaces and locked dependencies. Ch
 
 The Compose service started a manager built from the pinned source on Docker Engine 29.10.1. This run used a local image with the compiled manager binary and an offline network override. Liveness returned HTTP 200, readiness returned HTTP 503 while GitHub connectivity was absent, and unauthenticated management requests returned HTTP 401. The authenticated doctor check reached the real Docker API and reported host capacity. The same daemon ran the worker shell fixture in a nonroot container with networking disabled except for loopback. The fixture exited successfully with seeded registration credentials and a local GitHub protocol service. The release Dockerfile builds, ARM64 runtime checks and GitHub.com lifecycle still require separate validation.
 
+The native-bootstrap revision was also started in Docker Engine 29.10.1 with Compose 2.40.3 using the rebuilt release binary on the published Debian image runtime. The manager validated the generated pool and reached liveness, its PAT was available as a private file, and the manager-generated token survived a container restart. Network access was disabled and the PAT was a fixture, so live GitHub registration still needs validation.
+
 ## Capability boundaries
 
 - Chimera's current registration is persistent. Its runner loop can acquire more work after a completed job, and it exposes neither JIT bootstrapping nor a verified acquisition barrier for active drain. Cleanup only accepts an owned inactive worker and an offline and idle GitHub runner.

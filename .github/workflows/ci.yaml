@@ -110,23 +110,36 @@ jobs:
           docker buildx build --load --platform "$IMAGE_PLATFORM" --target worker --tag "$ECHIDNAD_WORKER_IMAGE" .
       - name: Validate Compose and manager CLI
         run: |
-          export ECHIDNAD_CONFIG_PATH="$RUNNER_TEMP/echidnad.toml"
-          export ECHIDNAD_GITHUB_SECRET_PATH="$RUNNER_TEMP/echidnad-github-token"
-          export ECHIDNAD_MANAGEMENT_SECRET_PATH="$RUNNER_TEMP/echidnad-api-token"
-          umask 077
-          cat > "$ECHIDNAD_CONFIG_PATH" <<EOF
-          [[pools]]
-          name = "ci"
-          target = "example/private-repository"
-          labels = ["echidnad-ci"]
-          lifecycle = "persistent"
-          trust = "trusted"
-          worker_image = "$ECHIDNAD_WORKER_IMAGE"
+          export ECHIDNAD_BOOTSTRAP_TARGET=example/private-repository
+          export ECHIDNAD_BOOTSTRAP_POLICY=trusted-persistent
+          export ECHIDNAD_GITHUB_PAT=ci-no-real-credential
+          docker compose config --quiet
+          docker compose run --rm --no-deps -T manager validate
+      - name: Boot the native manager with a Portainer-style configuration
+        shell: bash
+        run: |
+          export ECHIDNAD_BOOTSTRAP_TARGET=example/private-repository
+          export ECHIDNAD_BOOTSTRAP_POLICY=trusted-persistent
+          export ECHIDNAD_GITHUB_PAT=ci-not-a-real-credential
+          offline="$RUNNER_TEMP/echidnad-offline.yaml"
+          cat > "$offline" <<'EOF'
+          services:
+            manager:
+              network_mode: none
           EOF
-          touch "$ECHIDNAD_GITHUB_SECRET_PATH" "$ECHIDNAD_MANAGEMENT_SECRET_PATH"
-          docker compose --profile tools config --quiet
-          docker compose run --rm -T manager --config /etc/echidnad/echidnad.toml validate
-          docker compose run --rm -T worker-image
+          compose=(docker compose --project-name echidnad-ci -f compose.yaml -f "$offline")
+          cleanup() {
+            "${compose[@]}" down --volumes
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up --detach --pull never --wait --wait-timeout 45
+          "${compose[@]}" exec -T manager echidnad health
+          "${compose[@]}" exec -T manager /bin/sh -ec '
+            test "$(stat -c %a /run/secrets/github_token)" = 400
+            test "$(stat -c %a /var/lib/echidnad/management-token)" = 600
+            test "$(wc -c </var/lib/echidnad/management-token)" -eq 65
+            test -z "${ECHIDNAD_GITHUB_PAT:-}"
+          '
       - name: Verify the worker runtime
         run: |
           docker run --rm --interactive --network none --cap-drop ALL \
@@ -147,6 +160,34 @@ jobs:
             test "$("$binary" -p 'process.versions.node.split(".")[0]')" = "$major"
           done
           CHECK_WORKER
+      - name: Execute a shell job from the local broker fixture
+        shell: bash
+        run: |
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/echidnad-worker-fixture.XXXXXX")"
+          fixture_image=echidnad-worker-fixture:local
+          docker buildx build --load --platform "$IMAGE_PLATFORM" --target rust-build --tag "$fixture_image" .
+          fixture_builder="$(docker create --entrypoint cargo "$fixture_image" \
+            test --locked --manifest-path worker/Cargo.toml -p echidnad-chimera \
+            --test upstream --no-run --message-format=json)"
+          trap 'docker rm -f "$fixture_builder" >/dev/null' EXIT
+          docker start --attach "$fixture_builder" | jq -esr '
+            select(any(.[]; .reason == "build-finished" and .success == true))
+            | [.[] | select(.reason == "compiler-artifact" and .target.name == "upstream" and .executable != null) | .executable]
+            | if length == 1 then .[0] else error("Expected one upstream test binary") end
+          ' > "$fixture_dir/executable-path"
+          executable="$(cat "$fixture_dir/executable-path")"
+          docker cp "$fixture_builder:$executable" "$fixture_dir/upstream"
+          chmod 0555 "$fixture_dir/upstream"
+
+          docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,source=$fixture_dir/upstream,target=/usr/local/bin/echidnad-worker-fixture,readonly" \
+            --env TMPDIR=/var/lib/echidnad \
+            --env ECHIDNAD_TEST_NODE20=/opt/echidnad/bin/node20 \
+            --env ECHIDNAD_TEST_NODE24=/opt/echidnad/bin/node24 \
+            --entrypoint /usr/local/bin/echidnad-worker-fixture "$ECHIDNAD_WORKER_IMAGE" \
+            echidnad_worker_executes_and_cleans_up_a_shell_job --ignored --exact --nocapture \
+            | tee "$fixture_dir/worker-test.log"
+          grep -Fqx 'test echidnad_worker_executes_and_cleans_up_a_shell_job ... ok' "$fixture_dir/worker-test.log"
       - name: Scan the manager image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -10,22 +11,26 @@ use bollard::errors::Error as DockerError;
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary,
     ContainerSummaryStateEnum, HostConfig, HostConfigCgroupnsModeEnum, HostConfigLogConfig,
-    NetworkCreateRequest, SystemInfo,
+    ImageInspect, NetworkCreateRequest, SystemInfo,
 };
 use bollard::query_parameters::{
-    CreateContainerOptions, ListContainersOptions, ListNetworksOptions, UploadToContainerOptions,
+    CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions,
+    UploadToContainerOptions,
 };
 use bollard::{API_DEFAULT_VERSION, Docker, body_full};
 use echidnad_core::{
     Architecture, GitHubTarget, HostCapacity, ManagedWorker, ProvisioningBackend,
-    REGISTRATION_TOKEN_PATH, Resources, WORKER_SPEC_PATH, WORKER_STATE_DIR, WorkerPhase,
-    WorkerRequest, WorkerSpec,
+    REGISTRATION_TOKEN_PATH, Resources, WORKER_SPEC_PATH, WORKER_STATE_DIR, WorkerImageStatus,
+    WorkerPhase, WorkerRequest, WorkerSpec,
 };
+use futures_util::StreamExt;
 use tokio::sync::OnceCell;
+use tokio::time::timeout;
 
 const WORKER_USER: &str = "10001:10001";
 const WORKER_UID: u64 = 10001;
 const BOOTSTRAP_DIR: &str = "/run/echidnad";
+const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(300);
 
 const INSTANCE: &str = "io.echidnad.instance";
 const KIND: &str = "io.echidnad.kind";
@@ -103,32 +108,17 @@ impl DockerBackend {
         )])
     }
 
-    async fn inspect_image(&self, reference: &str, architecture: Architecture) -> Result<String> {
-        let image = self
-            .client()
-            .await?
-            .inspect_image(reference)
-            .await
-            .with_context(|| {
-                format!("Worker image {reference} is unavailable. Pull it on the Docker host.")
-            })?;
-        ensure!(
-            image.os.as_deref() == Some("linux")
-                && parse_architecture(image.architecture.as_deref())? == architecture,
-            "Worker image {reference} must be Linux/{platform_architecture}",
-            platform_architecture = docker_arch(architecture)
-        );
-        let config = image
-            .config
-            .context("Worker image has no execution metadata")?;
-        ensure!(
-            config.volumes.as_ref().is_none_or(Vec::is_empty),
-            "Worker image {reference} must not declare Docker volumes"
-        );
-        image
-            .id
-            .filter(|id| !id.is_empty())
-            .context("Docker returned a worker image without an ID")
+    async fn inspect_image(
+        &self,
+        reference: &str,
+        architecture: Architecture,
+    ) -> Result<Option<String>> {
+        validate_image_reference(reference)?;
+        match self.client().await?.inspect_image(reference).await {
+            Ok(image) => validate_image(image, reference, architecture).map(Some),
+            Err(error) if not_found(&error) => Ok(None),
+            Err(error) => Err(error).context("Cannot inspect the local Docker worker image"),
+        }
     }
 
     async fn remove_networks(&self, name: &str) -> Result<()> {
@@ -206,7 +196,8 @@ impl ProvisioningBackend for DockerBackend {
         );
         let image_id = self
             .inspect_image(&request.image, request.architecture)
-            .await?;
+            .await?
+            .with_context(|| missing_image(&request.image))?;
         let mut labels = self.labels("worker", name);
         labels.extend([
             (POOL.to_owned(), request.pool.clone()),
@@ -318,8 +309,132 @@ impl ProvisioningBackend for DockerBackend {
     }
 
     async fn image_ready(&self, image: &str, architecture: Architecture) -> Result<()> {
-        self.inspect_image(image, architecture).await.map(|_| ())
+        self.inspect_image(image, architecture)
+            .await?
+            .with_context(|| missing_image(image))?;
+        Ok(())
     }
+
+    async fn worker_image_status(
+        &self,
+        image: &str,
+        architecture: Architecture,
+    ) -> Result<WorkerImageStatus> {
+        Ok(
+            if self.inspect_image(image, architecture).await?.is_some() {
+                WorkerImageStatus::Ready
+            } else {
+                WorkerImageStatus::Missing
+            },
+        )
+    }
+
+    async fn prepare_worker_image(&self, image: &str, architecture: Architecture) -> Result<()> {
+        if self.inspect_image(image, architecture).await?.is_some() {
+            return Ok(());
+        }
+
+        let options = image_pull_options(image, architecture)?;
+        let client = self.client().await?;
+        timeout(IMAGE_PULL_TIMEOUT, async {
+            let mut stream = std::pin::pin!(client.create_image(Some(options), None, None));
+            while let Some(update) = stream.next().await {
+                if !matches!(update, Ok(progress) if progress.error_detail.is_none()) {
+                    // Registry messages may contain request details. Keep them out of logs and API results.
+                    bail!(
+                        "Docker could not pull worker image {image} anonymously. Check registry access and platform, or pre-pull it on the Docker host."
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+        .with_context(|| format!("Docker worker image pull timed out for {image}"))??;
+
+        self.image_ready(image, architecture).await
+    }
+}
+
+fn missing_image(image: &str) -> String {
+    format!(
+        "Worker image {image} is missing locally. Reconciliation can pull public images; pre-pull private images on the Docker host."
+    )
+}
+
+fn validate_image(
+    image: ImageInspect,
+    reference: &str,
+    architecture: Architecture,
+) -> Result<String> {
+    ensure!(
+        image.os.as_deref() == Some("linux")
+            && parse_architecture(image.architecture.as_deref())? == architecture,
+        "Worker image {reference} must be Linux/{platform_architecture}",
+        platform_architecture = docker_arch(architecture)
+    );
+    let config = image
+        .config
+        .context("Worker image has no execution metadata")?;
+    ensure!(
+        config.volumes.as_ref().is_none_or(Vec::is_empty),
+        "Worker image {reference} must not declare Docker volumes"
+    );
+    image
+        .id
+        .filter(|id| !id.is_empty())
+        .context("Docker returned a worker image without an ID")
+}
+
+fn validate_image_reference(reference: &str) -> Result<()> {
+    let repository = reference
+        .split_once('@')
+        .map_or(reference, |(repository, _)| repository);
+    ensure!(
+        !repository.is_empty()
+            && !repository.contains("://")
+            && !repository
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            && repository
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-:[]/".contains(&byte)),
+        "Worker image must be a Docker image reference"
+    );
+    if let Some((_, digest)) = reference.split_once('@') {
+        let (algorithm, hash) = digest
+            .split_once(':')
+            .context("Invalid worker image digest")?;
+        ensure!(
+            !algorithm.is_empty()
+                && algorithm
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+".contains(&byte))
+                && !hash.is_empty()
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid worker image digest"
+        );
+    }
+    Ok(())
+}
+
+fn image_pull_options(reference: &str, architecture: Architecture) -> Result<CreateImageOptions> {
+    let local_id = reference.strip_prefix("sha256:").unwrap_or(reference);
+    ensure!(
+        local_id.len() != 64 || !local_id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "A missing Docker image ID cannot be pulled. Use a registry image reference or load the image on the Docker host."
+    );
+    let tagged = reference.contains('@')
+        || reference
+            .rsplit('/')
+            .next()
+            .is_some_and(|part| part.contains(':'));
+    Ok(CreateImageOptions {
+        from_image: Some(reference.to_owned()),
+        // Docker pulls every tag when both fromImage and tag omit a tag and digest.
+        tag: (!tagged).then(|| "latest".to_owned()),
+        platform: format!("linux/{}", docker_arch(architecture)),
+        ..Default::default()
+    })
 }
 
 fn worker_config(
@@ -574,7 +689,7 @@ fn not_found(error: &DockerError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bollard::models::{ContainerConfig, ContainerState};
+    use bollard::models::{ContainerConfig, ContainerState, ImageConfig};
     use echidnad_core::Lifecycle;
     use std::io::Read;
 
@@ -596,6 +711,71 @@ mod tests {
                 memory_bytes: 128 * 1024 * 1024,
             },
         }
+    }
+
+    #[test]
+    fn missing_image_pulls_one_tag_or_digest_for_the_requested_platform() {
+        for reference in [
+            "worker",
+            "registry.example:5000/team/worker",
+            "[::1]:5000/worker",
+        ] {
+            validate_image_reference(reference).unwrap();
+            let options = image_pull_options(reference, Architecture::Arm64).unwrap();
+            assert_eq!(options.from_image.as_deref(), Some(reference));
+            assert_eq!(options.tag.as_deref(), Some("latest"));
+            assert_eq!(options.platform, "linux/arm64");
+            assert!(options.from_src.is_none());
+        }
+        let digest_reference = format!("registry.example/team/worker@sha256:{}", "a".repeat(64));
+        for reference in ["worker:0.1.0", digest_reference.as_str()] {
+            validate_image_reference(reference).unwrap();
+            let options = image_pull_options(reference, Architecture::Amd64).unwrap();
+            assert_eq!(options.from_image.as_deref(), Some(reference));
+            assert_eq!(options.tag, None);
+            assert_eq!(options.platform, "linux/amd64");
+        }
+        let id = "a".repeat(64);
+        assert!(image_pull_options(&id, Architecture::Amd64).is_err());
+        assert!(image_pull_options(&format!("sha256:{id}"), Architecture::Amd64).is_err());
+    }
+
+    #[test]
+    fn image_inspection_rejects_credentials_and_incompatible_runtime_metadata() {
+        for reference in [
+            "https://example.org/worker",
+            "user:password@registry.example/worker",
+            "worker?token=fixture",
+            "worker@sha256:invalid",
+            "registry.example/team/../worker",
+        ] {
+            assert!(validate_image_reference(reference).is_err());
+        }
+        let image = ImageInspect {
+            id: Some("sha256:fixture".into()),
+            architecture: Some("amd64".into()),
+            os: Some("linux".into()),
+            config: Some(ImageConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_image(image.clone(), "worker", Architecture::Amd64).unwrap(),
+            "sha256:fixture"
+        );
+        assert!(validate_image(image.clone(), "worker", Architecture::Arm64).is_err());
+        let wrong_os = ImageInspect {
+            os: Some("windows".into()),
+            ..image.clone()
+        };
+        assert!(validate_image(wrong_os, "worker", Architecture::Amd64).is_err());
+        let declares_volume = ImageInspect {
+            config: Some(ImageConfig {
+                volumes: Some(vec!["/data".into()]),
+                ..Default::default()
+            }),
+            ..image
+        };
+        assert!(validate_image(declares_volume, "worker", Architecture::Amd64).is_err());
     }
 
     #[test]

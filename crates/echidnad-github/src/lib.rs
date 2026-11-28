@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-use echidnad_core::{DemandDiscovery, GitHubRunners, GitHubTarget, QueuedJob, RunnerRecord};
+use echidnad_core::{
+    DemandDiscovery, GitHubRunners, GitHubTarget, QueuedJob, RunnerRecord, RunnerRegistrationAuth,
+};
 use reqwest::header::LINK;
 use reqwest::{Method, Response, StatusCode};
 use secrecy::SecretString;
@@ -255,20 +257,6 @@ impl GitHubRunners for GitHubBackend {
         listed.into_iter().map(runner_record).collect()
     }
 
-    async fn registration_token(&self, target: &GitHubTarget) -> Result<SecretString> {
-        let operation = "create runner registration token";
-        let mut path = runner_path(target);
-        path.push("registration-token");
-        let response = self.http.send(Method::POST, &path, &[], operation).await?;
-        require_status(&response, StatusCode::CREATED, operation)?;
-        let registration: Registration = decode(response, operation).await?;
-        ensure!(
-            !registration.token.trim().is_empty(),
-            "GitHub returned an empty registration token"
-        );
-        Ok(registration.token.into())
-    }
-
     async fn delete_runner(&self, target: &GitHubTarget, id: u64) -> Result<()> {
         ensure!(id > 0, "GitHub runner ID must be positive");
         let id_segment = id.to_string();
@@ -287,6 +275,23 @@ impl GitHubRunners for GitHubBackend {
             }
         }
         require_status(&response, StatusCode::NO_CONTENT, operation)
+    }
+}
+
+#[async_trait]
+impl RunnerRegistrationAuth for GitHubBackend {
+    async fn registration_token(&self, target: &GitHubTarget) -> Result<SecretString> {
+        let operation = "create runner registration token";
+        let mut path = runner_path(target);
+        path.push("registration-token");
+        let response = self.http.send(Method::POST, &path, &[], operation).await?;
+        require_status(&response, StatusCode::CREATED, operation)?;
+        let registration: Registration = decode(response, operation).await?;
+        ensure!(
+            !registration.token.trim().is_empty(),
+            "GitHub returned an empty registration token"
+        );
+        Ok(registration.token.into())
     }
 }
 
