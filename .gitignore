@@ -1,0 +1,6 @@
+/target/
+/worker/target/
+/secrets/
+/echidnad.toml
+/echidnad.lock
+/.coverage/

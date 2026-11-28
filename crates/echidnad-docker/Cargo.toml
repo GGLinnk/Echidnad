@@ -1,0 +1,17 @@
+[package]
+name = "echidnad-docker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bollard = { version = "0.21", default-features = false, features = ["pipe"] }
+echidnad-core.workspace = true
+tar = { version = "0.4", default-features = false }
+tokio = { version = "1", features = ["sync"] }
+toml.workspace = true
+tracing.workspace = true

@@ -1,0 +1,80 @@
+name: Release images
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'GGLinnk/echidnad' && !github.event.release.prerelease
+    uses: ./.github/workflows/ci.yaml
+    with:
+      export_images: true
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the release version
+        id: release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The release tag must be vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          cargo_version="$(cargo +stable metadata --format-version=1 --no-deps --locked | jq -er '.packages[] | select(.name == "echidnad") | .version')"
+          worker_version="$(cargo +stable metadata --manifest-path worker/Cargo.toml --format-version=1 --no-deps --locked | jq -er '.packages[] | select(.name == "echidnad-worker") | .version')"
+          if [[ "$cargo_version" != "$version" || "$worker_version" != "$version" ]]; then
+            echo "The release tag must match the Cargo manager ($cargo_version) and worker ($worker_version) versions" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: echidnad-images-*
+          path: artifacts
+          merge-multiple: true
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish both platform images and verify the indexes
+        env:
+          IMAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          manager=ghcr.io/gglinnk/echidnad
+          worker=ghcr.io/gglinnk/echidnad-worker
+          for arch in amd64 arm64; do
+            docker image load --input "artifacts/echidnad-images-$arch.tar.gz"
+            test "$(docker image inspect --format '{{.Architecture}}' echidnad-ci:local)" = "$arch"
+            test "$(docker image inspect --format '{{.Architecture}}' echidnad-worker-ci:local)" = "$arch"
+            docker image tag echidnad-ci:local "$manager:$IMAGE_VERSION-$arch"
+            docker image tag echidnad-worker-ci:local "$worker:$IMAGE_VERSION-$arch"
+            docker image push "$manager:$IMAGE_VERSION-$arch"
+            docker image push "$worker:$IMAGE_VERSION-$arch"
+            docker image rm echidnad-ci:local echidnad-worker-ci:local
+          done
+          for image in "$manager" "$worker"; do
+            docker buildx imagetools create --tag "$image:$IMAGE_VERSION" \
+              "$image:$IMAGE_VERSION-amd64" "$image:$IMAGE_VERSION-arm64"
+            docker buildx imagetools inspect --raw "$image:$IMAGE_VERSION" \
+              | jq -e '([.manifests[].platform.architecture] | sort) == ["amd64", "arm64"]'
+          done

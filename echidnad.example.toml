@@ -1,0 +1,41 @@
+[github]
+token_file = "/run/secrets/github_token"
+
+[api]
+bind = "127.0.0.1:8787"
+token_file = "/run/secrets/management_token"
+
+[docker]
+socket = "/var/run/docker.sock"
+instance = "echidnad"
+
+[state]
+directory = "/var/lib/echidnad"
+
+[limits]
+maximum_workers = 8
+maximum_starts_per_cycle = 1
+maximum_registration_attempts = 3
+reconcile_seconds = 60
+cooldown_seconds = 300
+minimum_free_memory_bytes = 0
+minimum_free_disk_bytes = 0
+
+[limits.maximum_reserved]
+cpu_millis = 8000
+memory_bytes = 8589934592
+
+[[pools]]
+name = "private-ci"
+target = "your-owner/your-private-repo"
+labels = ["echidnad"]
+lifecycle = "persistent"
+trust = "trusted"
+minimum = 1
+maximum = 2
+autoscale = false
+worker_image = "ghcr.io/gglinnk/echidnad-worker:0.1.0"
+
+[pools.resources]
+cpu_millis = 1000
+memory_bytes = 1073741824

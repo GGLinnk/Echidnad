@@ -1,0 +1,440 @@
+openapi: 3.1.0
+info:
+  title: Echidnad Management API
+  version: 0.1.0
+  description: Management of trusted, persistent GitHub Actions workers. The configured bearer token grants access to versioned management routes.
+security:
+  - managementToken: []
+paths:
+  /health:
+    get:
+      operationId: liveness
+      summary: Check manager liveness
+      security: []
+      responses:
+        '200':
+          description: The management listener is responsive.
+  /health/ready:
+    get:
+      operationId: readiness
+      summary: Check orchestration readiness
+      security: []
+      responses:
+        '200':
+          description: The manager is ready.
+        '503':
+          description: The manager is starting, shutting down, or requires operator intervention.
+  /v1/openapi.yaml:
+    get:
+      operationId: readOpenApi
+      summary: Read the OpenAPI contract
+      responses:
+        '200':
+          description: OpenAPI document.
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/versions:
+    get:
+      operationId: readVersions
+      summary: Report application and manager dependency versions
+      responses:
+        '200':
+          description: Versions resolved by Cargo for the manager. Deployed worker dependency versions are unverified.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Versions'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/capabilities:
+    get:
+      operationId: readCapabilities
+      summary: Report backend selection and capability validation status
+      responses:
+        '200':
+          description: Readiness, backend selection, and known capability status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Capabilities'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/config:
+    get:
+      operationId: readConfiguration
+      summary: Inspect active pool and resource settings
+      responses:
+        '200':
+          description: Active settings with credential fields omitted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Configuration'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/config/validation:
+    get:
+      operationId: validateConfiguration
+      summary: Validate the active configuration
+      responses:
+        '200':
+          description: Active configuration is valid.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [valid]
+                properties:
+                  valid: {const: true}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: Active configuration failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/pools:
+    get:
+      operationId: listPools
+      summary: List configured runner pools
+      responses:
+        '200':
+          description: Active pool configuration.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Pool'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/workers:
+    get:
+      operationId: listWorkers
+      summary: List Docker workers owned by this instance
+      responses:
+        '200':
+          description: Current worker inventory.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Worker'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/doctor:
+    get:
+      operationId: runDiagnostics
+      summary: Run read-only manager diagnostics
+      responses:
+        '200':
+          description: The status of each diagnostic check, including any failures.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DiagnosticCheck'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/dry-run:
+    get:
+      operationId: planReconciliation
+      summary: Observe demand and compute placements without changing resources
+      responses:
+        '200':
+          description: Read-only orchestration plan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Plan'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/reconcile:
+    post:
+      operationId: reconcile
+      summary: Observe and apply the current orchestration plan
+      responses:
+        '200':
+          description: Reconciliation attempt. Inspect errors and blocked pools for partial results.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reconciliation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/workers/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: Exact worker name returned by the inventory.
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$'
+    delete:
+      operationId: cleanupWorker
+      summary: Clean up one inactive, owned worker
+      responses:
+        '204':
+          description: Worker cleanup completed.
+        '400':
+          description: The worker name is malformed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The manager could not safely complete cleanup for this worker.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    managementToken:
+      type: http
+      scheme: bearer
+  responses:
+    Unauthorized:
+      description: A management bearer token is missing or invalid.
+      headers:
+        WWW-Authenticate:
+          schema: {type: string}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unavailable:
+      description: An orchestration dependency or observation is unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: The manager could not complete the operation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: string}
+        message: {type: string}
+    Versions:
+      type: object
+      required: [name, version, dependencies]
+      properties:
+        name: {type: string}
+        version: {type: string}
+        dependencies:
+          type: array
+          items:
+            type: object
+            required: [name, version]
+            properties:
+              name: {type: string}
+              version: {type: string}
+              revision: {type: string}
+    Capabilities:
+      type: object
+      required: [ready, backends, capabilities]
+      properties:
+        ready: {type: boolean}
+        backends:
+          type: object
+          required: [execution, scheduling, provisioning, demand_discovery]
+          properties:
+            execution:
+              type: string
+              description: Execution backend expected in the distributed worker image. The manager cannot verify the deployed worker binary.
+            scheduling: {type: [string, 'null']}
+            provisioning: {type: [string, 'null']}
+            demand_discovery: {type: [string, 'null']}
+        capabilities:
+          type: object
+          additionalProperties:
+            enum: [supported, unsupported, unavailable, degraded, unverified]
+    Architecture:
+      type: string
+      enum: [amd64, arm64]
+    Resources:
+      type: object
+      required: [cpu_millis, memory_bytes]
+      properties:
+        cpu_millis: {type: integer, minimum: 0}
+        memory_bytes: {type: integer, minimum: 0}
+    Limits:
+      type: object
+      required: [maximum_workers, maximum_starts_per_cycle, maximum_registration_attempts, reconcile_seconds, cooldown_seconds, minimum_free_memory_bytes, minimum_free_disk_bytes, maximum_reserved]
+      properties:
+        maximum_workers: {type: integer, minimum: 1}
+        maximum_starts_per_cycle: {type: integer, minimum: 1}
+        maximum_registration_attempts: {type: integer, minimum: 1}
+        reconcile_seconds: {type: integer, minimum: 1}
+        cooldown_seconds: {type: integer, minimum: 1}
+        minimum_free_memory_bytes: {type: integer, minimum: 0}
+        minimum_free_disk_bytes: {type: integer, minimum: 0}
+        maximum_reserved:
+          $ref: '#/components/schemas/Resources'
+    Configuration:
+      type: object
+      required: [api, docker, limits, pools]
+      properties:
+        api:
+          type: object
+          required: [bind]
+          properties:
+            bind: {type: string}
+        docker:
+          type: object
+          required: [instance]
+          properties:
+            instance: {type: string}
+        limits:
+          $ref: '#/components/schemas/Limits'
+        pools:
+          type: array
+          items:
+            $ref: '#/components/schemas/Pool'
+    Pool:
+      type: object
+      required: [name, target, labels, lifecycle, trust, minimum, maximum, autoscale, worker_image, architecture, resources]
+      properties:
+        name: {type: string}
+        target: {type: string}
+        labels:
+          type: array
+          items: {type: string}
+        lifecycle: {const: persistent}
+        trust: {const: trusted}
+        minimum: {type: integer, minimum: 1}
+        maximum: {type: integer, minimum: 1}
+        autoscale: {type: boolean}
+        worker_image: {type: string}
+        architecture:
+          oneOf:
+            - $ref: '#/components/schemas/Architecture'
+            - type: 'null'
+        resources:
+          $ref: '#/components/schemas/Resources'
+    Worker:
+      type: object
+      required: [id, name, pool, target, phase, resources]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        pool: {type: string}
+        target: {type: string}
+        phase:
+          enum: [running, created, exited]
+        resources:
+          $ref: '#/components/schemas/Resources'
+    DiagnosticCheck:
+      type: object
+      required: [name, status, detail]
+      properties:
+        name: {type: string}
+        status: {type: string}
+        detail: {type: string}
+    HostCapacity:
+      type: object
+      required: [architecture, total, free_memory_bytes, free_disk_bytes]
+      properties:
+        architecture:
+          $ref: '#/components/schemas/Architecture'
+        total:
+          $ref: '#/components/schemas/Resources'
+        free_memory_bytes: {type: [integer, 'null'], minimum: 0}
+        free_disk_bytes: {type: [integer, 'null'], minimum: 0}
+    PoolDemand:
+      type: object
+      required: [pool, labels, minimum, maximum, existing, resources, queued]
+      properties:
+        pool: {type: string}
+        labels:
+          type: array
+          items: {type: string}
+        minimum: {type: integer, minimum: 0}
+        maximum: {type: integer, minimum: 0}
+        existing: {type: integer, minimum: 0}
+        resources:
+          $ref: '#/components/schemas/Resources'
+        queued:
+          type: integer
+          minimum: 0
+          description: Queued jobs assigned to the pool after idle worker capacity is accounted for.
+    SchedulingInput:
+      type: object
+      required: [pools, available, remaining_workers]
+      properties:
+        pools:
+          type: array
+          items:
+            $ref: '#/components/schemas/PoolDemand'
+        available:
+          $ref: '#/components/schemas/Resources'
+        remaining_workers: {type: integer, minimum: 0}
+    Decision:
+      type: object
+      required: [pool, reason]
+      properties:
+        pool: {type: string}
+        reason: {type: string}
+    Plan:
+      type: object
+      required: [host, workers, input, create, blocked, unmatched_jobs, minimums_online]
+      properties:
+        host:
+          $ref: '#/components/schemas/HostCapacity'
+        workers:
+          type: array
+          items:
+            $ref: '#/components/schemas/Worker'
+        input:
+          $ref: '#/components/schemas/SchedulingInput'
+        create:
+          type: array
+          items:
+            $ref: '#/components/schemas/Decision'
+        blocked:
+          type: array
+          items:
+            $ref: '#/components/schemas/Decision'
+        unmatched_jobs: {type: integer, minimum: 0}
+        minimums_online: {type: boolean}
+    Reconciliation:
+      type: object
+      required: [plan, started, errors]
+      properties:
+        plan:
+          $ref: '#/components/schemas/Plan'
+        started:
+          type: array
+          items:
+            $ref: '#/components/schemas/Worker'
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/Decision'

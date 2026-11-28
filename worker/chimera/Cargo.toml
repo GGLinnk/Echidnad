@@ -1,0 +1,21 @@
+[package]
+name = "echidnad-chimera"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+chimera = { git = "https://github.com/quinck-io/chimera", version = "0.5.2" }
+echidnad-core.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+rsa = "0.9"
+tempfile.workspace = true
+wiremock = "0.6"

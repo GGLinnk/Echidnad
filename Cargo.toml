@@ -1,0 +1,65 @@
+[package]
+name = "echidnad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "A Docker-native GitHub Actions runner orchestrator"
+
+[workspace]
+members = ["crates/*"]
+exclude = ["worker"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.99"
+repository = "https://github.com/GGLinnk/Echidnad"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+echidnad-core = { path = "crates/echidnad-core" }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "net", "io-util", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "1"
+tracing = "0.1"
+
+[features]
+default = ["runnerd", "docker", "github"]
+runnerd = ["dep:echidnad-runnerd"]
+docker = ["dep:echidnad-docker"]
+github = ["dep:echidnad-github"]
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+echidnad-core.workspace = true
+echidnad-docker = { path = "crates/echidnad-docker", optional = true }
+echidnad-github = { path = "crates/echidnad-github", optional = true }
+echidnad-runnerd = { path = "crates/echidnad-runnerd", optional = true }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+subtle = "2"
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+
+[profile.dev]
+debug = 0

@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      export_images:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and components
+        run: |
+          rustup toolchain install 1.100 --profile minimal --component clippy,rustfmt,llvm-tools-preview
+          rustup default 1.100
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: actionlint,cargo-hack,cargo-llvm-cov
+      - name: Check workflows and formatting
+        run: |
+          actionlint
+          cargo fmt --all --check
+          cargo fmt --manifest-path worker/Cargo.toml --all --check
+      - name: Check optional backend combinations
+        run: |
+          cargo hack check --locked --package echidnad --all-targets --feature-powerset
+          cargo check --locked --manifest-path worker/Cargo.toml --package echidnad-worker --no-default-features
+      - name: Lint Rust
+        run: |
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked --manifest-path worker/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: Test core without optional backends
+        run: cargo test --locked --package echidnad --no-default-features
+      - name: Test all backends and collect coverage
+        run: |
+          cargo llvm-cov --locked --workspace --all-features --all-targets --lcov --output-path "$PWD/coverage-manager.lcov"
+          cargo llvm-cov --locked --manifest-path worker/Cargo.toml --workspace --all-targets --lcov --output-path "$PWD/coverage-worker.lcov"
+      - name: Validate Rust documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo test --locked --workspace --all-features --doc
+          cargo doc --locked --workspace --all-features --no-deps
+          cargo test --locked --manifest-path worker/Cargo.toml --workspace --doc
+          cargo doc --locked --manifest-path worker/Cargo.toml --workspace --no-deps
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: |
+            coverage-manager.lcov
+            coverage-worker.lcov
+          if-no-files-found: error
+
+  audit:
+    name: Dependency audit (${{ matrix.lockfile }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [Cargo.lock, worker/Cargo.lock]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit
+      - name: Scan Rust dependencies
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: cargo audit --file "$LOCKFILE" --deny warnings
+
+  docker:
+    name: Docker (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ECHIDNAD_MANAGER_IMAGE: echidnad-ci:local
+      ECHIDNAD_WORKER_IMAGE: echidnad-worker-ci:local
+      IMAGE_PLATFORM: linux/${{ matrix.architecture }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build images
+        run: |
+          docker buildx build --load --platform "$IMAGE_PLATFORM" --target manager --tag "$ECHIDNAD_MANAGER_IMAGE" .
+          docker buildx build --load --platform "$IMAGE_PLATFORM" --target worker --tag "$ECHIDNAD_WORKER_IMAGE" .
+      - name: Validate Compose and manager CLI
+        run: |
+          export ECHIDNAD_CONFIG_PATH="$RUNNER_TEMP/echidnad.toml"
+          export ECHIDNAD_GITHUB_SECRET_PATH="$RUNNER_TEMP/echidnad-github-token"
+          export ECHIDNAD_MANAGEMENT_SECRET_PATH="$RUNNER_TEMP/echidnad-api-token"
+          umask 077
+          cat > "$ECHIDNAD_CONFIG_PATH" <<EOF
+          [[pools]]
+          name = "ci"
+          target = "example/private-repository"
+          labels = ["echidnad-ci"]
+          lifecycle = "persistent"
+          trust = "trusted"
+          worker_image = "$ECHIDNAD_WORKER_IMAGE"
+          EOF
+          touch "$ECHIDNAD_GITHUB_SECRET_PATH" "$ECHIDNAD_MANAGEMENT_SECRET_PATH"
+          docker compose --profile tools config --quiet
+          docker compose run --rm -T manager --config /etc/echidnad/echidnad.toml validate
+          docker compose run --rm -T worker-image
+      - name: Verify the worker runtime
+        run: |
+          docker run --rm --interactive --network none --cap-drop ALL \
+            --security-opt no-new-privileges --entrypoint /bin/sh "$ECHIDNAD_WORKER_IMAGE" -se <<'CHECK_WORKER'
+          test "$(id -u)" -eq 10001
+          test "$(id -g)" -eq 10001
+          test -w /run/echidnad
+          test -w /var/lib/echidnad
+          test ! -e /var/run/docker.sock
+          test ! -e /run/secrets/github_token
+          case "$(uname -m)" in
+            x86_64) node_arch=x64 ;;
+            aarch64) node_arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          for major in 20 24; do
+            binary="/var/lib/echidnad/externals/node$major-linux-$node_arch/bin/node"
+            test "$("$binary" -p 'process.versions.node.split(".")[0]')" = "$major"
+          done
+          CHECK_WORKER
+      - name: Scan the manager image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: echidnad-ci:local
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Scan the worker image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: echidnad-worker-ci:local
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Export validated images
+        if: inputs.export_images
+        env:
+          IMAGE_ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          docker image save "$ECHIDNAD_MANAGER_IMAGE" "$ECHIDNAD_WORKER_IMAGE" \
+            | gzip -1 > "echidnad-images-$IMAGE_ARCHITECTURE.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.export_images
+        with:
+          name: echidnad-images-${{ matrix.architecture }}
+          path: echidnad-images-${{ matrix.architecture }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

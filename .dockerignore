@@ -1,0 +1,15 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!README.md
+!docs
+!docs/openapi.yaml
+!src
+!src/**
+!crates
+!crates/**
+!worker
+!worker/**
+**/target
+**/.git
