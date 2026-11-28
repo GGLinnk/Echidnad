@@ -42,14 +42,21 @@ impl Config {
         Ok(management)
     }
 
-    pub fn initialize_management_token(&self, github: &SecretString) -> Result<SecretString> {
-        let path = self.management_token_path()?;
-        if self.api.token_file.is_none()
+    pub fn management_token_will_be_generated(&self) -> Result<bool> {
+        self.can_generate_token_at(&self.management_token_path()?)
+    }
+
+    fn can_generate_token_at(&self, path: &Path) -> Result<bool> {
+        Ok(self.api.token_file.is_none()
             && path == self.state.directory.join("management-token")
             && !path
                 .try_exists()
-                .context("checking management token state")?
-        {
+                .context("checking management token state")?)
+    }
+
+    pub fn initialize_management_token(&self, github: &SecretString) -> Result<SecretString> {
+        let path = self.management_token_path()?;
+        if self.can_generate_token_at(&path)? {
             fs::create_dir_all(&self.state.directory)
                 .context("creating manager state directory")?;
             let mut random = [0_u8; 32];

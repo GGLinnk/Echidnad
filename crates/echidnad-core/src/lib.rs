@@ -1,6 +1,6 @@
 use std::{fmt, path::PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -172,6 +172,40 @@ pub struct Placement {
 
 pub trait SchedulingBackend: Send + Sync {
     fn plan(&self, input: &SchedulingInput) -> Result<Vec<Placement>>;
+}
+
+/// Validates a credential-free container image reference before it is used or displayed.
+pub fn validate_image_reference(reference: &str) -> Result<()> {
+    let repository = reference
+        .split_once('@')
+        .map_or(reference, |(repository, _)| repository);
+    ensure!(
+        !repository.is_empty()
+            && !repository.starts_with('-')
+            && !repository.contains("://")
+            && !repository
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            && repository
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-:[]/".contains(&byte)),
+        "Worker image must be a Docker image reference"
+    );
+    if let Some((_, digest)) = reference.split_once('@') {
+        let (algorithm, hash) = digest
+            .split_once(':')
+            .context("Invalid worker image digest")?;
+        ensure!(
+            !algorithm.is_empty()
+                && algorithm
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+".contains(&byte))
+                && !hash.is_empty()
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid worker image digest"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]

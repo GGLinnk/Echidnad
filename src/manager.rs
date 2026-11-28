@@ -95,6 +95,14 @@ pub struct Reconciliation {
 }
 
 impl Reconciliation {
+    pub fn blockers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.plan.blockers().chain(
+            self.errors
+                .iter()
+                .map(|entry| (entry.pool.as_str(), entry.reason.as_str())),
+        )
+    }
+
     pub fn succeeded(&self) -> bool {
         self.errors.is_empty() && self.plan.blocked.is_empty() && self.plan.minimums_online
     }
@@ -191,6 +199,7 @@ impl Manager {
             let pool_workers = workers.iter().filter(|worker| worker.pool == pool.name);
             let mut existing = 0_u32;
             let mut unresolved = false;
+            let mut incompatible_registration = false;
             let mut pool_idle = Vec::new();
             let mut online = 0_u32;
             let architecture = pool.architecture.unwrap_or(host.architecture);
@@ -226,7 +235,11 @@ impl Manager {
                     .iter()
                     .find(|record| record.name == worker.name && record.online)
                 {
-                    online += u32::from(labels_cover(&record.labels, &labels));
+                    if labels_cover(&record.labels, &labels) {
+                        online += 1;
+                    } else {
+                        incompatible_registration = true;
+                    }
                     if !record.busy {
                         pool_idle.push(record.labels.clone());
                     }
@@ -248,7 +261,12 @@ impl Manager {
                 });
                 continue;
             }
-            if online < pool.minimum && existing >= pool.maximum {
+            if online < pool.minimum && incompatible_registration && existing >= pool.minimum {
+                blocked.push(Decision {
+                    pool: pool.name.clone(),
+                    reason: "an online worker is missing configured runner labels; inspect its registration before recreating it".into(),
+                });
+            } else if online < pool.minimum && existing >= pool.maximum {
                 blocked.push(Decision {
                     pool: pool.name.clone(),
                     reason: "pool is at capacity with fewer online runners carrying the configured labels than its minimum; inspect worker logs and GitHub runner labels".into(),
@@ -824,6 +842,27 @@ mod observation_tests {
         assert_eq!(
             plan.create.first().map(|placement| placement.pool.as_str()),
             Some("affordable")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_label_drift_reports_a_blocker_below_maximum_without_replacing_a_worker()
+    -> Result<()> {
+        let pool = pool("linux", "example/project", 1000, 2, false);
+        let mut fixture = Fixture::new(3000);
+        fixture.add_worker(
+            &pool,
+            &["self-hosted", "linux", "x64", "old-label"],
+            true,
+            false,
+        );
+        let plan = fixture.manager(vec![pool]).plan().await?;
+        assert!(plan.create.is_empty());
+        assert!(!plan.minimums_online);
+        assert!(
+            plan.blockers()
+                .any(|(_, reason)| reason.contains("missing configured runner labels"))
         );
         Ok(())
     }

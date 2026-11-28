@@ -103,7 +103,9 @@ maximum = 2
             "pools.0.labels": ["fixture"]
         }"#,
         )?;
-        let config = cli.config.resolve(&matches, environment)?;
+        let config = cli
+            .config
+            .resolve(&matches, &ConfigArgs::default(), environment)?;
         config.validate()?;
         assert_eq!(config.api.bind.port(), 9080);
         assert_eq!(config.pools[0].maximum, 4);
@@ -111,6 +113,32 @@ maximum = 2
         assert_eq!(config.limits.reconcile_seconds, 75);
         assert_eq!(config.limits.maximum_workers, 5);
         assert_eq!(config.pools[0].target.to_string(), "owner/repo");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(feature = "runnerd", feature = "docker", feature = "github"))]
+    fn cli_group_replacement_preserves_environment_resolution_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config_file = temp.path().join("echidnad.toml");
+        fs::write(&config_file, "")?;
+        let env_args = TestCli::parse_from([
+            "from-env",
+            "--pools",
+            r#"[{"name":"env","target":"owner/env","lifecycle":"persistent","trust":"trusted"}]"#,
+        ]);
+        let cli_matches = TestCli::command().get_matches_from([
+            "echidnad", "--config", config_file.to_str().unwrap(), "--pools",
+            r#"[{"name":"cli","target":"owner/cli","lifecycle":"persistent","trust":"trusted","maximum":3}]"#,
+        ]);
+        let cli = TestCli::from_arg_matches(&cli_matches)?;
+        let overrides = serde_json::from_str(r#"{"pools.0.maximum":2}"#)?;
+        let config = cli
+            .config
+            .resolve(&cli_matches, &env_args.config, overrides)?;
+        config.validate()?;
+        assert_eq!(config.pools[0].name, "cli");
+        assert_eq!(config.pools[0].maximum, 3);
         Ok(())
     }
 

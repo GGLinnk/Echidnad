@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use echidnad_core::{Architecture, GitHubTarget, Lifecycle, Resources};
+use echidnad_core::{Architecture, GitHubTarget, Lifecycle, Resources, validate_image_reference};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -196,7 +196,7 @@ impl Config {
         }
 
         let BootstrapPolicy::TrustedPersistent = self.bootstrap.policy.context(
-            "Chimera requires explicit consent for persistent, trusted workflows; set bootstrap.policy to trusted-persistent",
+            "Chimera requires explicit consent for persistent, trusted workflows. Set ECHIDNAD_BOOTSTRAP_POLICY, --bootstrap-policy or bootstrap.policy to trusted-persistent.",
         )?;
         let autoscale = target.repository().is_some();
         self.pools.push(Pool {
@@ -301,13 +301,8 @@ impl Config {
                 "pool {} needs at least 10 millicores, at least 64 MiB of memory, and resources within the reservation budget",
                 pool.name
             );
-            ensure!(
-                !pool.worker_image.is_empty()
-                    && !pool.worker_image.starts_with('-')
-                    && !pool.worker_image.contains(char::is_whitespace),
-                "pool {} requires a Docker image reference",
-                pool.name
-            );
+            validate_image_reference(&pool.worker_image)
+                .with_context(|| format!("pool {} worker image is invalid", pool.name))?;
             let mut labels = HashSet::new();
             for label in &pool.labels {
                 ensure!(

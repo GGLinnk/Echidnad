@@ -7,9 +7,12 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      ECHIDNAD_BOOTSTRAP_TARGET: ${ECHIDNAD_BOOTSTRAP_TARGET:?set the GitHub owner/repository or organization}
-      ECHIDNAD_BOOTSTRAP_POLICY: ${ECHIDNAD_BOOTSTRAP_POLICY:?explicitly select trusted-persistent}
+      ECHIDNAD_BOOTSTRAP_TARGET:
+      ECHIDNAD_BOOTSTRAP_POLICY:
       ECHIDNAD_BOOTSTRAP_WORKER_IMAGE: ${ECHIDNAD_WORKER_IMAGE:-ghcr.io/gglinnk/echidnad-worker:0.1.0}
+      ECHIDNAD_OVERRIDES:
+      ECHIDNAD_POOLS:
+      ECHIDNAD_LIMITS:
       ECHIDNAD_DOCKER_INSTANCE: ${ECHIDNAD_DOCKER_INSTANCE:-${COMPOSE_PROJECT_NAME:-echidnad}}
     volumes:
       - type: bind

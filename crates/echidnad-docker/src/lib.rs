@@ -21,7 +21,7 @@ use bollard::{API_DEFAULT_VERSION, Docker, body_full};
 use echidnad_core::{
     Architecture, GitHubTarget, HostCapacity, ManagedWorker, ProvisioningBackend,
     REGISTRATION_TOKEN_PATH, Resources, WORKER_SPEC_PATH, WORKER_STATE_DIR, WorkerImageStatus,
-    WorkerPhase, WorkerRequest, WorkerSpec,
+    WorkerPhase, WorkerRequest, WorkerSpec, validate_image_reference,
 };
 use futures_util::StreamExt;
 use tokio::sync::OnceCell;
@@ -383,38 +383,6 @@ fn validate_image(
         .id
         .filter(|id| !id.is_empty())
         .context("Docker returned a worker image without an ID")
-}
-
-fn validate_image_reference(reference: &str) -> Result<()> {
-    let repository = reference
-        .split_once('@')
-        .map_or(reference, |(repository, _)| repository);
-    ensure!(
-        !repository.is_empty()
-            && !repository.contains("://")
-            && !repository
-                .split('/')
-                .any(|part| matches!(part, "" | "." | ".."))
-            && repository
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-:[]/".contains(&byte)),
-        "Worker image must be a Docker image reference"
-    );
-    if let Some((_, digest)) = reference.split_once('@') {
-        let (algorithm, hash) = digest
-            .split_once(':')
-            .context("Invalid worker image digest")?;
-        ensure!(
-            !algorithm.is_empty()
-                && algorithm
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+".contains(&byte))
-                && !hash.is_empty()
-                && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "Invalid worker image digest"
-        );
-    }
-    Ok(())
 }
 
 fn image_pull_options(reference: &str, architecture: Architecture) -> Result<CreateImageOptions> {

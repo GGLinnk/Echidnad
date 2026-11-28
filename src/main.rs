@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use config::{Config, ConfigArgs, read_secret_file};
-use echidnad_core::{ProvisioningBackend, SchedulingBackend};
+use echidnad_core::{ProvisioningBackend, SchedulingBackend, WorkerImageStatus};
 use manager::Manager;
 use secrecy::SecretString;
 use serde::Serialize;
@@ -183,10 +183,23 @@ pub(crate) async fn diagnostics(manager: &Manager) -> Vec<Check> {
         },
     ];
     let config = &manager.config;
-    let token_result = read_secret_file(&config.github.token_file)
-        .and_then(|github| config.management_token(&github))
-        .map(|_| ());
-    checks.push(check("management credential", token_result));
+    let token_status = config
+        .management_token_will_be_generated()
+        .and_then(|pending| {
+            if !pending {
+                let github = read_secret_file(&config.github.token_file)?;
+                config.management_token(&github)?;
+            }
+            Ok(pending)
+        });
+    checks.push(match token_status {
+        Ok(true) => Check {
+            name: "management credential",
+            status: "info",
+            detail: "the manager will generate a credential at first startup".into(),
+        },
+        result => check("management credential", result.map(|_| ())),
+    });
     let storage = config.state.directory.metadata().map_or_else(
         |error| format!("{} ({error})", config.state.directory.display()),
         |_| format!("{} exists", config.state.directory.display()),
@@ -205,14 +218,24 @@ pub(crate) async fn diagnostics(manager: &Manager) -> Vec<Check> {
             });
             for pool in &config.pools {
                 let architecture = pool.architecture.unwrap_or(host.architecture);
-                checks.push(check(
-                    "worker image",
-                    manager
-                        .docker
-                        .image_ready(&pool.worker_image, architecture)
-                        .await
-                        .map_err(|error| error.context(pool.name.clone())),
-                ));
+                let status = manager
+                    .docker
+                    .worker_image_status(&pool.worker_image, architecture)
+                    .await;
+                checks.push(match status {
+                    Ok(WorkerImageStatus::Missing) => Check {
+                        name: "worker image",
+                        status: "unverified",
+                        detail: format!(
+                            "{}: image absent locally; provisioning will attempt an anonymous pull",
+                            pool.name
+                        ),
+                    },
+                    result => check(
+                        "worker image",
+                        result.map(|_| ()).with_context(|| pool.name.clone()),
+                    ),
+                });
             }
         }
         Err(error) => checks.push(check("Docker API", Err(error))),
@@ -309,6 +332,9 @@ async fn serve(config: Config) -> Result<()> {
                         Ok(report) => {
                             ready.store(report.succeeded(), Ordering::Release);
                             tracing::info!(succeeded = report.succeeded(), "reconciliation complete");
+                            for (pool, reason) in report.blockers() {
+                                tracing::warn!(pool, reason, "pool reconciliation requires attention");
+                            }
                         }
                         Err(error) => {
                             ready.store(false, Ordering::Release);

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, env, fs, net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{ArgMatches, Args, parser::ValueSource};
+use clap::{ArgMatches, Args, Command, FromArgMatches, parser::ValueSource};
 use echidnad_core::GitHubTarget;
 
 use super::schema::{BootstrapPolicy, Config};
@@ -15,7 +15,7 @@ fn parse_bootstrap_policy(value: &str) -> Result<BootstrapPolicy> {
     }
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct ConfigArgs {
     #[arg(long, env = "ECHIDNAD_CONFIG", global = true)]
     pub config: Option<PathBuf>,
@@ -47,7 +47,7 @@ pub struct ConfigArgs {
 
 impl ConfigArgs {
     pub fn load(&self, matches: &ArgMatches) -> Result<Config> {
-        let mut config = self.resolve(matches, environment_overrides()?)?;
+        let mut config = self.resolve_process_sources(matches)?;
         config.apply_bootstrap()?;
         config.validate()?;
         ensure!(
@@ -62,15 +62,30 @@ impl ConfigArgs {
     }
 
     pub fn health_bind(&self, matches: &ArgMatches) -> Result<SocketAddr> {
-        Ok(self.resolve(matches, environment_overrides()?)?.api.bind)
+        Ok(self.resolve_process_sources(matches)?.api.bind)
+    }
+
+    fn resolve_process_sources(&self, matches: &ArgMatches) -> Result<Config> {
+        // Parse environment defaults independently. Clap normally returns only
+        // its winning argument value, so a CLI replacement could hide an ENV
+        // array that another ENV setting needs to patch before CLI precedence.
+        let command = Self::augment_args(Command::new("echidnad-configuration"));
+        let environment_matches = command.try_get_matches_from(["echidnad-configuration"])?;
+        let environment_args = Self::from_arg_matches(&environment_matches)?;
+        self.resolve(matches, &environment_args, environment_overrides()?)
     }
 
     pub(super) fn resolve(
         &self,
         matches: &ArgMatches,
+        environment_args: &Self,
         environment: BTreeMap<String, toml::Value>,
     ) -> Result<Config> {
-        let path = match &self.config {
+        let cli_config = at_source(
+            self.config.as_ref(),
+            matches.value_source("config") == Some(ValueSource::CommandLine),
+        );
+        let path = match cli_config.or(environment_args.config.as_ref()) {
             Some(path) => Some(path.clone()),
             None => discover()?,
         };
@@ -92,9 +107,11 @@ impl ConfigArgs {
             }
             None => Config::default(),
         };
-        self.apply_direct(&mut config, matches, ValueSource::EnvVariable)?;
+        environment_args.apply_direct(&mut config, |_| true)?;
         config = apply_overrides(config, environment)?;
-        self.apply_direct(&mut config, matches, ValueSource::CommandLine)?;
+        self.apply_direct(&mut config, |argument| {
+            matches.value_source(argument) == Some(ValueSource::CommandLine)
+        })?;
         apply_overrides(
             config,
             self.overrides
@@ -112,13 +129,7 @@ impl ConfigArgs {
         )
     }
 
-    fn apply_direct(
-        &self,
-        config: &mut Config,
-        matches: &ArgMatches,
-        source: ValueSource,
-    ) -> Result<()> {
-        let selected = |argument| matches.value_source(argument) == Some(source);
+    fn apply_direct(&self, config: &mut Config, selected: impl Fn(&str) -> bool) -> Result<()> {
         if let Some(path) = at_source(
             self.github_token_file.as_ref(),
             selected("github_token_file"),
