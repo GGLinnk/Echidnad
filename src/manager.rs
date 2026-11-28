@@ -90,7 +90,7 @@ impl Reconciliation {
 }
 
 impl Manager {
-    #[cfg(all(feature = "docker", feature = "github", feature = "runnerd"))]
+    #[cfg(feature = "github")]
     pub fn new(
         config: Config,
         docker: Arc<dyn ProvisioningBackend>,

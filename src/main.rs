@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use config::{Config, ConfigArgs, read_secret_file};
+use echidnad_core::{ProvisioningBackend, SchedulingBackend};
 use manager::Manager;
 use secrecy::SecretString;
 use serde::Serialize;
@@ -120,25 +121,43 @@ async fn main() -> Result<()> {
 }
 
 fn build_manager(config: Config, github_token: SecretString) -> Result<Manager> {
-    #[cfg(all(feature = "docker", feature = "github", feature = "runnerd"))]
+    let docker: Option<Arc<dyn ProvisioningBackend>> = {
+        #[cfg(feature = "docker")]
+        {
+            Some(Arc::new(echidnad_docker::DockerBackend::new(
+                &config.docker.socket,
+                &config.docker.instance,
+            )?))
+        }
+        #[cfg(not(feature = "docker"))]
+        None
+    };
+    let scheduler: Option<Arc<dyn SchedulingBackend>> = {
+        #[cfg(feature = "runnerd")]
+        {
+            Some(Arc::new(echidnad_runnerd::RunnerdScheduler))
+        }
+        #[cfg(not(feature = "runnerd"))]
+        None
+    };
+
+    #[cfg(feature = "github")]
     {
         let github = Arc::new(echidnad_github::GitHubBackend::new(github_token)?);
-        let docker = Arc::new(echidnad_docker::DockerBackend::new(
-            &config.docker.socket,
-            &config.docker.instance,
-        )?);
+        let docker = docker.context("the Docker backend is unavailable in this build")?;
+        let scheduler = scheduler.context("the runnerd backend is unavailable in this build")?;
         Ok(Manager::new(
             config,
             docker,
             github.clone(),
             github,
-            Arc::new(echidnad_runnerd::RunnerdScheduler),
+            scheduler,
         ))
     }
-    #[cfg(not(all(feature = "docker", feature = "github", feature = "runnerd")))]
+    #[cfg(not(feature = "github"))]
     {
-        let _ = (config, github_token);
-        anyhow::bail!("this build does not include all manager backends")
+        let _ = (config, github_token, docker, scheduler);
+        anyhow::bail!("the GitHub backend is unavailable in this build")
     }
 }
 
