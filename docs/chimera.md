@@ -25,6 +25,14 @@ On shutdown the worker first stops polling and gives an active job up to 300 sec
 
 ## Validation
 
-From the repository root, `cargo test --locked --manifest-path worker/Cargo.toml -p echidnad-chimera` exercises the application-owned credential handling, lifecycle validation and state locking, and the public upstream protocol client against loopback mocks. These tests use neither GitHub nor Docker.
+From the repository root, `cargo test --locked --manifest-path worker/Cargo.toml -p echidnad-chimera` exercises credential handling, lifecycle validation, state locking and the upstream protocol client against a loopback service. The functional fixture sends a job, runs a real Bash step, checks its file and log output, and verifies the completion response, workspace cleanup and session closing.
+
+To run the same fixture through the Echidnad `run_worker` adapter, use a Linux worker environment without a Docker socket or `DOCKER_HOST`, and provide paths to installed Node.js runtimes. The fixture uses seeded runner credentials and a loopback service for GitHub's broker, OAuth and job endpoints.
+
+```sh
+ECHIDNAD_TEST_NODE20=/path/to/node20 ECHIDNAD_TEST_NODE24=/path/to/node24 \
+  cargo test --locked --manifest-path worker/Cargo.toml -p echidnad-chimera --test upstream \
+  echidnad_worker_executes_and_cleans_up_a_shell_job -- --ignored
+```
 
 Chimera 0.5.2 depends on `rsa` 0.9 for worker-side JWT signing. That dependency is within the affected range for [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html), which lists `rsa` 0.10.0 or newer as fixed. A release that requires a clean dependency audit needs an upstream Chimera update or a different execution backend.

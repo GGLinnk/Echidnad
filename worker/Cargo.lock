@@ -574,6 +574,7 @@ dependencies = [
  "chimera",
  "echidnad-core",
  "rsa",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",

@@ -4,13 +4,17 @@
 
 | Area | Evidence |
 |---|---|
-| Chimera execution interface | A consumer compiled against the public library at Chimera v0.5.2. A mock runner protocol exercised OAuth, broker session creation, long polling, idle shutdown, and cleanup. See [Chimera integration](chimera.md). |
+| Chimera execution interface | A local protocol service supplied a job through Chimera v0.5.2. The Echidnad worker adapter executed a real Bash step, returned its output and success result, cleaned the workspace, and closed its broker session. See [Chimera integration](chimera.md). |
 | runnerd scheduling interface | A consumer compiled and exercised the published `runnerd-core` 0.1.8 planner for queued labels, CPU and memory admission, warm capacity and idle selection. Echidnad uses the planner's admission decisions for scale-up with application-owned pool limits. |
 | runnerd WebUI | The published `runnerd-web` 0.1.8 server constructs a runnerd Unix-socket client and its renderers are private. An Echidnad WebUI would require a frontend consuming the REST API. |
 | GitHub provider | HTTP fixtures exercise authentication headers, repository and organization runner endpoints, pagination, rate limits and incomplete demand. |
-| Docker adapter | Unit tests inspect generated container restrictions, credential staging, capacity and ownership checks. A live daemon is required to verify image startup, worker file extraction, resource enforcement and removal. |
+| Docker adapter | A live smoke test on Docker Engine 29.10.1, Linux AMD64 and cgroup v2 exercised worker creation and cleanup with a small fixture image. The worker checked UID/GID 10001, private bootstrap files, and effective CPU, memory, swap and PID limits. The adapter rejected cleanup of an active worker and removed the exited worker and its dedicated network. |
 
 The manager and worker use separate Cargo workspaces and locked dependencies. Chimera and runnerd select incompatible Bollard model versions. Their communication stays at the existing container boundary.
+
+## Local Compose smoke test
+
+The Compose service started a manager built from the pinned source on Docker Engine 29.10.1. This run used a local image with the compiled manager binary and an offline network override. Liveness returned HTTP 200, readiness returned HTTP 503 while GitHub connectivity was absent, and unauthenticated management requests returned HTTP 401. The authenticated doctor check reached the real Docker API and reported host capacity. The same daemon ran the worker shell fixture in a nonroot container with networking disabled except for loopback. The fixture exited successfully with seeded registration credentials and a local GitHub protocol service. The release Dockerfile builds, ARM64 runtime checks and GitHub.com lifecycle still require separate validation.
 
 ## Capability boundaries
 
