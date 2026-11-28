@@ -18,6 +18,14 @@ The Compose service started a manager built from the pinned source on Docker Eng
 
 The native-bootstrap revision was also started in Docker Engine 29.10.1 with Compose 2.40.3 using the rebuilt release binary on the published Debian image runtime. The manager validated the generated pool and reached liveness, its PAT was available as a private file, and the manager-generated token survived a container restart. Network access was disabled and the PAT was a fixture, so live GitHub registration still needs validation.
 
+## Correction branch checks
+
+The locked suites passed 47 manager-workspace tests and 7 worker-workspace tests. The worker run included the protocol fixture with real Node.js 20 and 24. Clippy passed in both workspaces. The manager also passed compilation with each optional feature combination. Actionlint passed on the GitHub workflows.
+
+Local `cargo llvm-cov` line coverage was 64.54% for the manager workspace and 67.96% for the worker workspace. The suites do not yet meet the full coverage target. These totals do not include the separate Docker probes.
+
+The final Docker AMD64 probe booted both the native bootstrap configuration and the explicit pool mode with Compose 2.40.3. It verified structured environment overrides, file-secret permissions and the same management credential after restart. This probe used development images and a local fixture credential with network access disabled.
+
 ## Capability boundaries
 
 - Chimera's current registration is persistent. Its runner loop can acquire more work after a completed job, and it exposes neither JIT bootstrapping nor a verified acquisition barrier for active drain. Cleanup only accepts an owned inactive worker and an offline and idle GitHub runner.
